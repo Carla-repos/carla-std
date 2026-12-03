@@ -81,28 +81,12 @@ extend uint64 {
     }
 }
 
-extend int     { void print = fn(self) { self.*::to64()::print(); } }
-extend uint    { void print = fn(self) { self.*::to64()::print(); } }
-extend char    { void print = fn(self) { self.*::to64()::print(); } }
-extend bool    { void print = fn(self) { self.*::to64()::print(); } }
-extend int8    { void print = fn(self) { self.*::to64()::print(); } }
-extend uint8   { void print = fn(self) { self.*::to64()::print(); } }
-extend byte    { void print = fn(self) { self.*::to64()::print(); } }
-extend ibyte   { void print = fn(self) { self.*::to64()::print(); } }
-extend ubyte   { void print = fn(self) { self.*::to64()::print(); } }
-extend int16   { void print = fn(self) { self.*::to64()::print(); } }
-extend uint16  { void print = fn(self) { self.*::to64()::print(); } }
-extend short   { void print = fn(self) { self.*::to64()::print(); } }
-extend ishort  { void print = fn(self) { self.*::to64()::print(); } }
-extend ushort  { void print = fn(self) { self.*::to64()::print(); } }
-extend int32   { void print = fn(self) { self.*::to64()::print(); } }
-extend uint32  { void print = fn(self) { self.*::to64()::print(); } }
-extend word    { void print = fn(self) { self.*::to64()::print(); } }
-extend iword   { void print = fn(self) { self.*::to64()::print(); } }
-extend uword   { void print = fn(self) { self.*::to64()::print(); } }
-extend long    { void print = fn(self) { self.*::to64()::print(); } }
-extend ilong   { void print = fn(self) { self.*::to64()::print(); } }
-extend ulong   { void print = fn(self) { self.*::to64()::print(); } }
+@for t in ( int, uint, char, bool, int8, uint8,
+            byte, ibyte, ubyte, int16, uint16, short, ishort,
+            ushort, int32, uint32, word, iword, uword, long,
+            ilong, ulong) {
+                extend $t { void print = fn(self) { self.*::to64()::print(); } }
+}
 
 void print = fn(string msg) {
     write(1, msg.as_cstr(), msg.len());
