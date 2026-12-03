@@ -1,4 +1,5 @@
 using string = |ulong, c_strz|;
+using heap_string = string;
 
 int strcmp_z = fn(c_strz a, c_strz b) {
     ulong i = 0 as ulong;
@@ -14,7 +15,32 @@ extend c_strz {
     }
 }
 
+extend heap_string {
+    void deinit = fn(self) {
+        if var sz, ptr := self.*; false {}
+        dump(ptr as byte*);
+    }
+
+    ulong len = fn(self) {
+        if var sz, _ := self.*; false {}
+        sz
+    }
+
+    c_strz as_cstr = fn(self) {
+        if var _, ptr := self.*; false {}
+        ptr
+    }
+}
+
 extend string {
+    string init = fn(ulong size, generic_ptr ptr) {
+        return size, ptr;
+    }
+
+    heap_string init_heap = fn(ulong size, generic_ptr ptr) {
+        return size, ptr;
+    }
+
     ulong len = fn(self) {
         if var sz, _ := self.*; false {}
         sz

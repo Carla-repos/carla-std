@@ -1,7 +1,108 @@
-@outside {
-    ..@import("strings");
-    ..@import("sys");
+@define TO64(T, R, P) {
+extend T { R to64 = fn(self) -> .(.(self as uint) as P*).* as R; }
 }
+
+@define TO64_SIGNED(T)   { TO64(T, int64,  T) }
+@define TO64_UNSIGNED(T) { TO64(T, uint64, T) }
+
+@for t in (int, bool, int8, byte, ibyte, int16, short, ishort,
+           int32, word, iword, ilong) { TO64_SIGNED($t) }
+
+@for t in (uint, char, uint8, ubyte, uint16, ushort,
+           uint32, uword, ulong) { TO64_UNSIGNED($t) }
+
+TO64(int64,  int64, long)
+TO64(uint64, int64, long)
+TO64(long,   int64, long)
+
+extend int64 {
+    heap_string to_string = fn(self) {
+        let allocation := alloc(21);
+        let size := 0;
+        let c := 0 as byte;
+        let v := self.* as uint64;
+
+        if self.* < 0 {
+            allocation[size] = 45;
+            size++;
+            v = 0 - v;
+        }
+
+        let d := 1 as uint64;
+        while v / d >= 10 {
+            d = d * 10;
+        }
+
+        while d > 0 {
+            c = .(v / d % 10 + 48) as byte;
+            allocation[size] = c;
+            size++;
+            d = d / 10;
+        }
+
+        allocation[size] = 0;
+        string.init_heap(size + 1, allocation)
+    }
+
+    void print = fn(self) {
+        let s := self.*::to_string();
+        defer s.deinit();
+        write(1, s.as_cstr(), s.len());
+    }
+}
+
+extend uint64 {
+    heap_string to_string = fn(self) {
+        let allocation := alloc(21);
+        let size := 0;
+        let c := 0 as byte;
+        let v := self.*;
+
+        let d := 1 as uint64;
+        while v / d >= 10 {
+            d = d * 10;
+        }
+
+        while d > 0 {
+            c = .(v / d % 10 + 48) as byte;
+            allocation[size] = c;
+            size++;
+            d = d / 10;
+        }
+
+        allocation[size] = 0;
+        string.init_heap(size + 1, allocation)
+    }
+
+    void print = fn(self) {
+        let s := self.*::to_string();
+        defer s.deinit();
+        write(1, s.as_cstr(), s.len());
+    }
+}
+
+extend int     { void print = fn(self) { self.*::to64()::print(); } }
+extend uint    { void print = fn(self) { self.*::to64()::print(); } }
+extend char    { void print = fn(self) { self.*::to64()::print(); } }
+extend bool    { void print = fn(self) { self.*::to64()::print(); } }
+extend int8    { void print = fn(self) { self.*::to64()::print(); } }
+extend uint8   { void print = fn(self) { self.*::to64()::print(); } }
+extend byte    { void print = fn(self) { self.*::to64()::print(); } }
+extend ibyte   { void print = fn(self) { self.*::to64()::print(); } }
+extend ubyte   { void print = fn(self) { self.*::to64()::print(); } }
+extend int16   { void print = fn(self) { self.*::to64()::print(); } }
+extend uint16  { void print = fn(self) { self.*::to64()::print(); } }
+extend short   { void print = fn(self) { self.*::to64()::print(); } }
+extend ishort  { void print = fn(self) { self.*::to64()::print(); } }
+extend ushort  { void print = fn(self) { self.*::to64()::print(); } }
+extend int32   { void print = fn(self) { self.*::to64()::print(); } }
+extend uint32  { void print = fn(self) { self.*::to64()::print(); } }
+extend word    { void print = fn(self) { self.*::to64()::print(); } }
+extend iword   { void print = fn(self) { self.*::to64()::print(); } }
+extend uword   { void print = fn(self) { self.*::to64()::print(); } }
+extend long    { void print = fn(self) { self.*::to64()::print(); } }
+extend ilong   { void print = fn(self) { self.*::to64()::print(); } }
+extend ulong   { void print = fn(self) { self.*::to64()::print(); } }
 
 void print = fn(string msg) {
     write(1, msg.as_cstr(), msg.len());
@@ -15,22 +116,30 @@ void println = fn(string msg) {
 ulong read_until = fn(byte* buf, ulong cap, byte delim) {
     ulong len = 0 as ulong;
     byte c = 0 as byte;
-
-    if cap == 0 as ulong {
-        return 0 as ulong;
-    }
-
+    if cap == 0 as ulong : return 0 as ulong;
     while len + 1 < cap {
         int n = read(0, &c, 1);
         if n <= 0 : break;
         if c == delim : break;
-
         buf[len] = c;
         len = len + 1;
     }
 
     buf[len] = 0 as byte;
     return len;
+}
+
+@define MAKE_ELSEIF(T) {
+else if strcmp_z(type, #T) == 0 : .(slot as T*)[0]::to64()::print();
+}
+
+void print_numeric = fn(c_strz type, byte* raw, ulong arg) {
+    let slot := raw + arg * 8;
+    if strcmp_z(type, "int") == 0 : .(slot as ilong*)[0]::to64()::print();
+    @for t in (uint, char, bool, int8, uint8, byte, ibyte, ubyte,
+               int16, uint16, short, ishort, ushort, int32, uint32,
+               word, iword, uword, int64, uint64, long, ilong, ulong) { MAKE_ELSEIF($t) }
+    else : write(1, "Unknown integer type", 12);
 }
 
 void print_until_mark = fn(string s, ulong* i) {
@@ -59,7 +168,7 @@ void printf = fn(c_strz fmt, []dyn) {
     let i   := 0 as ulong;
 
     while i < len {
-        stdio.print_until_mark(s, &i);
+        print_until_mark(s, &i);
         if i >= len || ptr[i] == 0 : break;
         i++;
         if arg < size {
@@ -68,12 +177,12 @@ void printf = fn(c_strz fmt, []dyn) {
                 if var sz, p := ppraw[arg].*; false {}
                 write(1, p, sz);
             }
-
-            if strcmp_z(types[arg].as_cstr(), "c_strz") == 0 {
+            else if strcmp_z(types[arg].as_cstr(), "c_strz") == 0 {
                 let ppraw := raw as c_strz*;
                 if var sz, p := ppraw[arg].to_string(); false {}
                 write(1, p, sz);
             }
+            else: print_numeric(types[arg].as_cstr(), raw, arg);
 
             arg++;
         }
