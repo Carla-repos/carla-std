@@ -8,3 +8,5 @@ int read = fn(int fd, byte* buf, uint size) {
     constexpr(runa: os == Linux and arch == x86_64)
     {   return syscall! 0x0(fd, buf, size); }
 }
+
+@export *

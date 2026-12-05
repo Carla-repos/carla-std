@@ -1,3 +1,7 @@
+..@import("strings");
+..@import("memory");
+..@import("sys");
+
 @define TO64(T, R, P) {
 extend T { R to64 = fn(self) -> .(.(self as uint) as P*).* as R; }
 }
@@ -14,6 +18,14 @@ extend T { R to64 = fn(self) -> .(.(self as uint) as P*).* as R; }
 TO64(int64,  int64, long)
 TO64(uint64, int64, long)
 TO64(long,   int64, long)
+
+@define PRINT_METHOD {
+    void print = fn(self) {
+        let s := self.*::to_string();
+        defer s.deinit();
+        write(1, s.as_cstr(), s.len());
+    }
+}
 
 extend int64 {
     heap_string to_string = fn(self) {
@@ -44,11 +56,7 @@ extend int64 {
         string.init_heap(size + 1, allocation)
     }
 
-    void print = fn(self) {
-        let s := self.*::to_string();
-        defer s.deinit();
-        write(1, s.as_cstr(), s.len());
-    }
+    PRINT_METHOD
 }
 
 extend uint64 {
@@ -74,11 +82,7 @@ extend uint64 {
         string.init_heap(size + 1, allocation)
     }
 
-    void print = fn(self) {
-        let s := self.*::to_string();
-        defer s.deinit();
-        write(1, s.as_cstr(), s.len());
-    }
+    PRINT_METHOD
 }
 
 @for t in ( int, uint, char, bool, int8, uint8,
@@ -88,14 +92,14 @@ extend uint64 {
                 extend $t { void print = fn(self) { self.*::to64()::print(); } }
 }
 
-void print = fn(string msg) {
-    write(1, msg.as_cstr(), msg.len());
+void print   = fn(c_strz msg) -> print(msg.to_string());
+void println = fn(c_strz msg) -> println(msg.to_string());
+void print   = fn(string msg) -> write(1, msg.as_cstr(), msg.len());
+void println = fn(string msg) {
+    print(msg);
+    print("\n");
 }
 
-void println = fn(string msg) {
-    write(1, msg.as_cstr(), msg.len());
-    write(1, "\n", 1);
-}
 
 ulong read_until = fn(byte* buf, ulong cap, byte delim) {
     ulong len = 0 as ulong;
@@ -123,7 +127,7 @@ void print_numeric = fn(c_strz type, byte* raw, ulong arg) {
     @for t in (uint, char, bool, int8, uint8, byte, ibyte, ubyte,
                int16, uint16, short, ishort, ushort, int32, uint32,
                word, iword, uword, int64, uint64, long, ilong, ulong) { MAKE_ELSEIF($t) }
-    else : write(1, "Unknown integer type", 12);
+    else: write(1, "Unknown integer type", 12);
 }
 
 void print_until_mark = fn(string s, ulong* i) {
@@ -172,3 +176,5 @@ void printf = fn(c_strz fmt, []dyn) {
         }
     }
 }
+
+@export * except { print_until_mark, print_numeric }
