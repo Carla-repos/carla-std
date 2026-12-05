@@ -2,6 +2,129 @@
 ..@import("memory");
 ..@import("sys");
 
+byte* out_init = fn(ulong cap, bool autoflush) {
+    let size := cap;
+    if cap < 64 {
+        size = 64 as ulong;
+    }
+
+    let out := alloc(size + 24);
+    let hdr := out as ulong*;
+    hdr[0] = 0 as ulong;
+    hdr[1] = size;
+
+    if autoflush { hdr[2] = 1 as ulong; }
+    else { hdr[2] = 0 as ulong; }
+
+    return out;
+}
+
+void flush = fn(byte* out) {
+    let hdr := out as ulong*;
+    if hdr[0] > 0 as ulong {
+        write(1, out + 24, hdr[0]);
+        hdr[0] = 0 as ulong;
+    }
+}
+
+void deinit = fn(byte* out) {
+    flush(out);
+    dump(out);
+}
+
+void out_put = fn(byte* out, byte* src, ulong n) {
+    let hdr := out as ulong*;
+
+    if n >= hdr[1] {
+        flush(out);
+        write(1, src, n);
+    } else {
+        if hdr[0] + n > hdr[1] : flush(out);
+
+        let dst := out + 24 + hdr[0];
+        let i := 0 as ulong;
+        while i < n {
+            dst[i] = src[i];
+            i++;
+        }
+
+        hdr[0] = hdr[0] + n;
+    }
+}
+
+void out_byte = fn(byte* out, byte c) {
+    let hdr := out as ulong*;
+    if hdr[0] >= hdr[1] : flush(out);
+
+    let data := out + 24;
+    data[hdr[0]] = c;
+    hdr[0] = hdr[0] + 1;
+}
+
+void out_newline = fn(byte* out) {
+    out_byte(out, 10 as byte);
+
+    let hdr := out as ulong*;
+    if hdr[2] != 0 as ulong : flush(out);
+}
+
+void out_cstr = fn(byte* out, byte* p) {
+    let n := 0 as ulong;
+    while p[n] != 0 { n++; }
+    out_put(out, p, n);
+}
+
+void out_u64 = fn(byte* out, uint64 v) {
+    let hdr := out as ulong*;
+    if hdr[0] + 21 > hdr[1] : flush(out);
+
+    let data := out + 24;
+    let pos := hdr[0];
+    let c := 0 as byte;
+
+    let d := 1 as uint64;
+    while v / d >= 10 {
+        d = d * 10;
+    }
+
+    while d > 0 {
+        c = .(v / d % 10 + 48) as byte;
+        data[pos] = c;
+        pos++;
+        d = d / 10;
+    }
+
+    hdr[0] = pos;
+}
+
+void out_i64 = fn(byte* out, int64 v) {
+    let u := v as uint64;
+    if v < 0 {
+        out_byte(out, 45 as byte);
+        u = 0 - u;
+    }
+
+    out_u64(out, u);
+}
+
+void print = fn(byte* out, c_strz msg) {
+    out_cstr(out, msg as byte*);
+}
+
+void print = fn(byte* out, string msg) {
+    out_put(out, msg.as_cstr(), msg.len());
+}
+
+void println = fn(byte* out, c_strz msg) {
+    out_cstr(out, msg as byte*);
+    out_newline(out);
+}
+
+void println = fn(byte* out, string msg) {
+    out_put(out, msg.as_cstr(), msg.len());
+    out_newline(out);
+}
+
 @define TO64(T, R, P) {
 extend T { R to64 = fn(self) -> .(.(self as uint) as P*).* as R; }
 }
@@ -21,9 +144,9 @@ TO64(long,   int64, long)
 
 @define PRINT_METHOD {
     void print = fn(self) {
-        let s := self.*::to_string();
-        defer s.deinit();
-        write(1, s.as_cstr(), s.len());
+        let out := out_init(32, false);
+        self.*::print_to(out);
+        deinit(out);
     }
 }
 
@@ -56,6 +179,8 @@ extend int64 {
         string.init_heap(size + 1, allocation)
     }
 
+    void print_to = fn(self, byte* out) { out_i64(out, self.*); }
+
     PRINT_METHOD
 }
 
@@ -82,6 +207,8 @@ extend uint64 {
         string.init_heap(size + 1, allocation)
     }
 
+    void print_to = fn(self, byte* out) { out_u64(out, self.*); }
+
     PRINT_METHOD
 }
 
@@ -89,17 +216,44 @@ extend uint64 {
             byte, ibyte, ubyte, int16, uint16, short, ishort,
             ushort, int32, uint32, word, iword, uword, long,
             ilong, ulong) {
-                extend $t { void print = fn(self) { self.*::to64()::print(); } }
+    extend $t {
+        void print    = fn(self) { self.*::to64()::print(); }
+        void print_to = fn(self, byte* out) { self.*::to64()::print_to(out); }
+    }
 }
 
-void print   = fn(c_strz msg) -> print(msg.to_string());
-void println = fn(c_strz msg) -> println(msg.to_string());
-void print   = fn(string msg) -> write(1, msg.as_cstr(), msg.len());
+@define NUM_PRINT(T) {
+    void print   = fn(byte* out, T v) { v::print_to(out); }
+    void println = fn(byte* out, T v) { v::print_to(out); out_newline(out); }
+}
+
+@for t in ( int, uint, char, bool, int8, uint8,
+            byte, ibyte, ubyte, int16, uint16, short, ishort,
+            ushort, int32, uint32, word, iword, uword, long,
+            ilong, ulong) { NUM_PRINT($t) }
+
+void print   = fn(byte* out, int64 v)  { out_i64(out, v); }
+void println = fn(byte* out, int64 v)  { out_i64(out, v); out_newline(out); }
+void print   = fn(byte* out, uint64 v) { out_u64(out, v); }
+void println = fn(byte* out, uint64 v) { out_u64(out, v); out_newline(out); }
+
+void print = fn(c_strz msg) {
+    let s := msg.to_string();
+    write(1, s.as_cstr(), s.len());
+}
+
+void println = fn(c_strz msg) {
+    let s := msg.to_string();
+    write(1, s.as_cstr(), s.len());
+    write(1, "\n", 1);
+}
+
+void print = fn(string msg) -> write(1, msg.as_cstr(), msg.len());
+
 void println = fn(string msg) {
-    print(msg);
-    print("\n");
+    write(1, msg.as_cstr(), msg.len());
+    write(1, "\n", 1);
 }
-
 
 ulong read_until = fn(byte* buf, ulong cap, byte delim) {
     ulong len = 0 as ulong;
@@ -118,63 +272,73 @@ ulong read_until = fn(byte* buf, ulong cap, byte delim) {
 }
 
 @define MAKE_ELSEIF(T) {
-else if strcmp_z(type, #T) == 0 : .(slot as T*)[0]::to64()::print();
+else if strcmp_z(type, #T) == 0 : .(slot as T*)[0]::to64()::print_to(out);
 }
 
-void print_numeric = fn(c_strz type, byte* raw, ulong arg) {
+void out_numeric = fn(byte* out, c_strz type, byte* raw, ulong arg) {
     let slot := raw + arg * 8;
-    if strcmp_z(type, "int") == 0 : .(slot as ilong*)[0]::to64()::print();
+    if strcmp_z(type, "int") == 0 : .(slot as ilong*)[0]::to64()::print_to(out);
     @for t in (uint, char, bool, int8, uint8, byte, ibyte, ubyte,
                int16, uint16, short, ishort, ushort, int32, uint32,
                word, iword, uword, int64, uint64, long, ilong, ulong) { MAKE_ELSEIF($t) }
-    else: write(1, "Unknown integer type", 12);
+    else: out_cstr(out, "Unknown integer type" as byte*);
 }
 
-void print_until_mark = fn(string s, ulong* i) {
-    if var size, ptr := s; false {}
+void out_until_mark = fn(byte* out, byte* ptr, ulong size, ulong* i) {
     let start := i.*;
 
     while i.* < size && ptr[i.*] != 0 {
         if ptr[i.*] == 37 {
             if ptr[i.* + 1] != 37 : break;
-            write(1, ptr + start, i.* - start);
-            write(1, ptr + i.*, 1);
+            out_put(out, ptr + start, i.* - start);
+            out_byte(out, 37 as byte);
             i.* += 2;
             start = i.*;
         } else { i.*++; }
     }
 
-    write(1, ptr + start, i.* - start);
+    out_put(out, ptr + start, i.* - start);
 }
 
-void printf = fn(c_strz fmt, []dyn) {
+@define PRINTF_BODY {
     if var size, types, raw := varargs; false {}
-    let s := fmt.to_string();
-    if var len, ptr := s; false {}
+
+    let ptr := fmt as byte*;
+    let len := 0 as ulong;
+    while ptr[len] != 0 { len++; }
 
     let arg := 0 as ulong;
     let i   := 0 as ulong;
 
     while i < len {
-        print_until_mark(s, &i);
+        out_until_mark(out, ptr, len, &i);
         if i >= len || ptr[i] == 0 : break;
         i++;
         if arg < size {
             if strcmp_z(types[arg].as_cstr(), "string") == 0 {
                 let ppraw := raw as string**;
                 if var sz, p := ppraw[arg].*; false {}
-                write(1, p, sz);
+                out_put(out, p, sz);
             }
             else if strcmp_z(types[arg].as_cstr(), "c_strz") == 0 {
                 let ppraw := raw as c_strz*;
-                if var sz, p := ppraw[arg].to_string(); false {}
-                write(1, p, sz);
+                out_cstr(out, ppraw[arg] as byte*);
             }
-            else: print_numeric(types[arg].as_cstr(), raw, arg);
+            else: out_numeric(out, types[arg].as_cstr(), raw, arg);
 
             arg++;
         }
     }
 }
 
-@export * except { print_until_mark, print_numeric }
+void printf = fn(byte* out, c_strz fmt, []dyn) {
+    PRINTF_BODY
+}
+
+void printf = fn(c_strz fmt, []dyn) {
+    let out := out_init(512, false);
+    PRINTF_BODY
+    deinit(out);
+}
+
+@export * except { out_until_mark, out_numeric }
