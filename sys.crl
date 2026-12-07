@@ -1,7 +1,9 @@
 void write = fn(int fd, byte* data, uint size) {
-    constexpr(runa: os == Linux and arch == x86_64) {
-        syscall! 0x1(fd, data, size);
-    }
+    constexpr(runa: os == Linux and arch == x86_64)
+    {   syscall! 0x1(fd, data, size); }
+
+    constexpr(runa: os == llvm and arch == gnu)
+    {   syscall! 0x1(fd, data, size); }
 }
 
 int read = fn(int fd, byte* buf, uint size) {

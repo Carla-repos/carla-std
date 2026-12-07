@@ -2,44 +2,50 @@
 ..@import("memory");
 ..@import("sys");
 
-byte* out_init = fn(ulong cap, bool autoflush) {
-    let size := cap;
-    if cap < 64 {
-        size = 64 as ulong;
-    }
+const BUFF_SZ := 1024 * 1024 * 4;
 
-    let out := alloc(size + 24);
-    let hdr := out as ulong*;
-    hdr[0] = 0 as ulong;
-    hdr[1] = size;
+using out_buff = byte*;
+extend out_buff {
+    out_buff init = fn(ulong cap, bool autoflush) {
+        let size := cap;
+        if cap < 64 {
+            size = 64 as ulong;
+        }
 
-    if autoflush { hdr[2] = 1 as ulong; }
-    else { hdr[2] = 0 as ulong; }
+        let out := alloc(size + 24);
+        let hdr := out as ulong*;
 
-    return out;
-}
-
-void flush = fn(byte* out) {
-    let hdr := out as ulong*;
-    if hdr[0] > 0 as ulong {
-        write(1, out + 24, hdr[0]);
         hdr[0] = 0 as ulong;
+        hdr[1] = size;
+
+        if autoflush { hdr[2] = 1 as ulong; }
+        else { hdr[2] = 0 as ulong; }
+
+        return out as out_buff;
+    }
+
+    void flush = fn(self) {
+        let hdr := self.* as ulong*;
+        if hdr[0] > 0 as ulong {
+            write(1, self.* + 24, hdr[0]);
+            hdr[0] = 0 as ulong;
+        }
+    }
+
+    void deinit = fn(self, []dyn) {
+        self.*.flush();
+        dump(self.*);
     }
 }
 
-void deinit = fn(byte* out) {
-    flush(out);
-    dump(out);
-}
-
-void out_put = fn(byte* out, byte* src, ulong n) {
+void out_put = fn(out_buff out, byte* src, ulong n) {
     let hdr := out as ulong*;
 
     if n >= hdr[1] {
-        flush(out);
+        out.flush();
         write(1, src, n);
     } else {
-        if hdr[0] + n > hdr[1] : flush(out);
+        if hdr[0] + n > hdr[1] : out.flush();
 
         let dst := out + 24 + hdr[0];
         let i := 0 as ulong;
@@ -52,31 +58,31 @@ void out_put = fn(byte* out, byte* src, ulong n) {
     }
 }
 
-void out_byte = fn(byte* out, byte c) {
+void out_byte = fn(out_buff out, byte c) {
     let hdr := out as ulong*;
-    if hdr[0] >= hdr[1] : flush(out);
+    if hdr[0] >= hdr[1] : out.flush();
 
     let data := out + 24;
     data[hdr[0]] = c;
     hdr[0] = hdr[0] + 1;
 }
 
-void out_newline = fn(byte* out) {
+void out_newline = fn(out_buff out) {
     out_byte(out, 10 as byte);
 
     let hdr := out as ulong*;
-    if hdr[2] != 0 as ulong : flush(out);
+    if hdr[2] != 0 as ulong :out.flush();
 }
 
-void out_cstr = fn(byte* out, byte* p) {
+void out_cstr = fn(out_buff out, byte* p) {
     let n := 0 as ulong;
     while p[n] != 0 { n++; }
     out_put(out, p, n);
 }
 
-void out_u64 = fn(byte* out, uint64 v) {
+void out_u64 = fn(out_buff out, uint64 v) {
     let hdr := out as ulong*;
-    if hdr[0] + 21 > hdr[1] : flush(out);
+    if hdr[0] + 21 > hdr[1] : out.flush();
 
     let data := out + 24;
     let pos := hdr[0];
@@ -97,7 +103,7 @@ void out_u64 = fn(byte* out, uint64 v) {
     hdr[0] = pos;
 }
 
-void out_i64 = fn(byte* out, int64 v) {
+void out_i64 = fn(out_buff out, int64 v) {
     let u := v as uint64;
     if v < 0 {
         out_byte(out, 45 as byte);
@@ -107,20 +113,20 @@ void out_i64 = fn(byte* out, int64 v) {
     out_u64(out, u);
 }
 
-void print = fn(byte* out, c_strz msg) {
+void print = fn(out_buff out, c_strz msg) {
     out_cstr(out, msg as byte*);
 }
 
-void print = fn(byte* out, string msg) {
+void print = fn(out_buff out, string msg) {
     out_put(out, msg.as_cstr(), msg.len());
 }
 
-void println = fn(byte* out, c_strz msg) {
+void println = fn(out_buff out, c_strz msg) {
     out_cstr(out, msg as byte*);
     out_newline(out);
 }
 
-void println = fn(byte* out, string msg) {
+void println = fn(out_buff out, string msg) {
     out_put(out, msg.as_cstr(), msg.len());
     out_newline(out);
 }
@@ -144,9 +150,9 @@ TO64(long,   int64, long)
 
 @define PRINT_METHOD {
     void print = fn(self) {
-        let out := out_init(32, false);
+        let out := out_buff.init(32, false);
         self.*::print_to(out);
-        deinit(out);
+        out.deinit(out);
     }
 }
 
@@ -179,7 +185,7 @@ extend int64 {
         string.init_heap(size + 1, allocation)
     }
 
-    void print_to = fn(self, byte* out) { out_i64(out, self.*); }
+    void print_to = fn(self, out_buff out) { out_i64(out, self.*); }
 
     PRINT_METHOD
 }
@@ -207,7 +213,7 @@ extend uint64 {
         string.init_heap(size + 1, allocation)
     }
 
-    void print_to = fn(self, byte* out) { out_u64(out, self.*); }
+    void print_to = fn(self, out_buff out) { out_u64(out, self.*); }
 
     PRINT_METHOD
 }
@@ -218,13 +224,13 @@ extend uint64 {
             ilong, ulong) {
     extend $t {
         void print    = fn(self) { self.*::to64()::print(); }
-        void print_to = fn(self, byte* out) { self.*::to64()::print_to(out); }
+        void print_to = fn(self, out_buff out) { self.*::to64()::print_to(out); }
     }
 }
 
 @define NUM_PRINT(T) {
-    void print   = fn(byte* out, T v) { v::print_to(out); }
-    void println = fn(byte* out, T v) { v::print_to(out); out_newline(out); }
+    void print   = fn(out_buff out, T v) { v::print_to(out); }
+    void println = fn(out_buff out, T v) { v::print_to(out); out_newline(out); }
 }
 
 @for t in ( int, uint, char, bool, int8, uint8,
@@ -232,10 +238,10 @@ extend uint64 {
             ushort, int32, uint32, word, iword, uword, long,
             ilong, ulong) { NUM_PRINT($t) }
 
-void print   = fn(byte* out, int64 v)  { out_i64(out, v); }
-void println = fn(byte* out, int64 v)  { out_i64(out, v); out_newline(out); }
-void print   = fn(byte* out, uint64 v) { out_u64(out, v); }
-void println = fn(byte* out, uint64 v) { out_u64(out, v); out_newline(out); }
+void print   = fn(out_buff out, int64 v)  { out_i64(out, v); }
+void println = fn(out_buff out, int64 v)  { out_i64(out, v); out_newline(out); }
+void print   = fn(out_buff out, uint64 v) { out_u64(out, v); }
+void println = fn(out_buff out, uint64 v) { out_u64(out, v); out_newline(out); }
 
 void print = fn(c_strz msg) {
     let s := msg.to_string();
@@ -275,7 +281,7 @@ ulong read_until = fn(byte* buf, ulong cap, byte delim) {
 else if strcmp_z(type, #T) == 0 : .(slot as T*)[0]::to64()::print_to(out);
 }
 
-void out_numeric = fn(byte* out, c_strz type, byte* raw, ulong arg) {
+void out_numeric = fn(out_buff out, c_strz type, byte* raw, ulong arg) {
     let slot := raw + arg * 8;
     if strcmp_z(type, "int") == 0 : .(slot as ilong*)[0]::to64()::print_to(out);
     @for t in (uint, char, bool, int8, uint8, byte, ibyte, ubyte,
@@ -284,7 +290,7 @@ void out_numeric = fn(byte* out, c_strz type, byte* raw, ulong arg) {
     else: out_cstr(out, "Unknown integer type" as byte*);
 }
 
-void out_until_mark = fn(byte* out, byte* ptr, ulong size, ulong* i) {
+void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {
     let start := i.*;
 
     while i.* < size && ptr[i.*] != 0 {
@@ -331,14 +337,14 @@ void out_until_mark = fn(byte* out, byte* ptr, ulong size, ulong* i) {
     }
 }
 
-void printf = fn(byte* out, c_strz fmt, []dyn) {
+void printf = fn(out_buff out, c_strz fmt, []dyn) {
     PRINTF_BODY
 }
 
 void printf = fn(c_strz fmt, []dyn) {
-    let out := out_init(512, false);
+    let out := out_buff.init(512, false);
     PRINTF_BODY
-    deinit(out);
+    out.deinit(out);
 }
 
 @export * except { out_until_mark, out_numeric }
