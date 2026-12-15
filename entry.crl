@@ -15,6 +15,3 @@ constexpr(runa: arch == llvm and libc == gnu) {
         main();
     }
 }
-
-
-@export *

@@ -1,0 +1,200 @@
+@outside {..@import("net/common");
+          ..@import("strings");
+          ..@import("utils");
+}
+
+uint16 dns_read16 = fn(byte* data, uint offset) {
+    return .(data[offset] as uint16 << 8) |
+           .(data[offset + 1] as uint16);
+}
+
+int dns_skip_name = fn(byte* data, uint size, uint _offset) {
+    uint offset = _offset;
+    while offset < size {
+        let length := data[offset] as uint;
+        offset += 1;
+
+        if length == 0 : return offset as int;
+
+        if .(length & 0xC0) == 0xC0 {
+            if offset >= size : return -1 as int;
+            return .(offset + 1) as int;
+        }
+
+        if offset + length > size : return -1 as int;
+
+        offset += length;
+    }
+
+    return -1 as int;
+}
+
+uint32 resolve_ipv4 = fn(string domain) {
+    let query := .[ubyte; 512] {::};
+    let response := .[ubyte; 512] {::};
+
+    let name := domain.as_cstr();
+    let name_len := domain.len();
+
+    if name_len == 0 || name_len > 253 : return 0 as uint32;
+
+    query[0] = 0x12;
+    query[1] = 0x34;
+    query[2] = 0x01;
+    query[5] = 0x01;
+
+    let size := 12 as ulong;
+    let i := 0 as ulong;
+
+    while i < name_len {
+        let start := i;
+
+        while i < name_len && name[i] != 0x2E {
+            i += 1;
+        }
+
+        let length := i - start;
+
+        if length == 0 || length > 63 : return 0 as uint32;
+        if size + length + 5 > 512 : return 0 as uint32;
+
+        query[size] = length as ubyte;
+        size += 1;
+
+        let j := start;
+
+        while j < i {
+            query[size] = name[j] as ubyte;
+            size += 1;
+            j += 1;
+        }
+
+        if i < name_len {
+            i += 1;
+            if i == name_len : break;
+        }
+    }
+
+    query[size] = 0;
+    size += 1;
+
+    query[size] = 0;
+    query[size + 1] = 1;
+    query[size + 2] = 0;
+    query[size + 3] = 1;
+    size += 4;
+
+    let socket := syscall! 0x29(2, 2, 0);
+
+    if socket < 0 : return 0 as uint32;
+
+    let dns := sockaddr_in.make(
+        2,
+        bswap16(53),
+        0x01010101,
+        0
+    );
+
+    let connected := syscall! 0x2A(
+        socket,
+        &dns,
+        16
+    );
+
+    if connected < 0 {
+        syscall! 0x3(socket, 0, 0);
+        return 0 as uint32;
+    }
+
+    let sent := syscall! 0x1(
+        socket,
+        .(.(&query) as c_strz*).*,
+        size
+    ) as ulong;
+
+    if sent != size {
+        syscall! 0x3(socket, 0, 0);
+        return 0 as uint32;
+    }
+
+    let fd := dns_pollfd.make(socket, 1, 0);
+
+    let ready := syscall! 0x7(
+        &fd,
+        1,
+        3000
+    );
+
+    if ready <= 0 {
+        syscall! 0x3(socket, 0, 0);
+        return 0 as uint32;
+    }
+
+    let received := syscall! 0x0(
+        socket,
+        .(.(&response) as c_strz*).*,
+        512
+    );
+
+    syscall! 0x3(socket, 0, 0);
+
+    if received < 12 : return 0 as uint32;
+
+    if .(response[2] & 0x80) == 0 : return 0 as uint32;
+    if .(response[3] & 0x0F) != 0 : return 0 as uint32;
+
+    let questions := dns_read16(.(.(&response) as c_strz*).*, 4);
+    let answers := dns_read16(.(.(&response) as c_strz*).*, 6);
+
+    let offset := 12;
+
+    i = 0;
+
+    while i < questions as ulong {
+        let next := dns_skip_name(
+            .(.(&response) as c_strz*).*,
+            received,
+            offset
+        );
+
+        if next < 0 || next + 4 > received : return 0 as uint32;
+
+        offset = next + 4;
+        i += 1;
+    }
+
+    i = 0;
+
+    while i < answers as ulong {
+        let next := dns_skip_name(
+            .(.(&response) as c_strz*).*,
+            received,
+            offset
+        );
+
+        if next < 0 || next + 10 > received : return 0 as uint32;
+
+        let type := dns_read16(.(.(&response) as c_strz*).*, next);
+        let class := dns_read16(.(.(&response) as c_strz*).*, next + 2);
+        let length := dns_read16(.(.(&response) as c_strz*).*, next + 8);
+
+        offset = next + 10;
+
+        if offset + length as int > received : return 0 as uint32;
+
+        if type == 1 && class == 1 && length == 4 {
+            let ipv4 :=
+                .(response[offset] as uint32 << 24) |
+                .(response[offset + 1] as uint32 << 16) |
+                .(response[offset + 2] as uint32 << 8) |
+                .(response[offset + 3] as uint32);
+
+            return bswap32(ipv4) as uint32;
+        }
+
+        offset += length as int;
+        i += 1;
+    }
+
+    return 0 as uint32;
+}

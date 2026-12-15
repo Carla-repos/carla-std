@@ -20,5 +20,3 @@ void dump = fn(byte *ptr) {
         syscall! 0xb(addr, len);
     }
 }
-
-@export *

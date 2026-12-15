@@ -1,0 +1,18 @@
+using sockaddr_in = |uint16, uint16, uint32, uint64|;
+using http_client = |int, bool|;
+using http_request = |char*, char*, char*|;
+using http_response = |byte*, uint|;
+
+extend sockaddr_in {
+    sockaddr_in make = fn(uint16 a, b, uint32 c, uint64 d) {
+        return a, b, c, d;
+    }
+}
+
+using dns_pollfd = |int, uint16, uint16|;
+
+extend dns_pollfd {
+    dns_pollfd make = fn(int fd, uint16 events, revents) {
+        return fd, events, revents;
+    }
+}

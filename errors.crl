@@ -1,0 +1,16 @@
+@outside {..@import("strings");
+}
+
+using error = byte*;
+
+extend error {
+    string what = fn(self) {
+        .(self.* as c_strz)::to_string()
+    }
+}
+
+extend c_strz {
+    error err = fn(self) {
+        self.* as error
+    }
+}

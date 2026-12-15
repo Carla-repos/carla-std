@@ -1,0 +1,92 @@
+our ..@import("net/dns");
+our ..@import("net/common");
+..@import("strings");
+..@import("errors");
+..@import("utils");
+const io := @import("stdio");
+
+extend http_client {
+    http_client init = fn() {
+        return syscall! 0x29(2, 1, 0), false;
+    }
+
+    void deinit = fn(self) {
+        if var socket, connected := self.*; false {}
+        if socket>= 0 : syscall! 0x3(socket, 0, 0);
+
+        self->0.* = -1;
+        self->1.* = false;
+    }
+
+    @uncert(int) connect = fn(self, uint32 addr, uint16 port) {
+        if var socket, connected := self.*; false {}
+        if socket < 0 : return -1, "The socket isn't ready."::err();
+
+        let addr_in := sockaddr_in.make(2, bswap16(port), addr, 0);
+
+        let result := syscall! 0x2a(
+            socket,
+            &addr_in,
+            16
+        );
+
+        if result < 0 : return result, nullptr;
+        self->1.* = 1;
+
+        return 0, nullptr;
+    }
+
+    @uncert(int) connect = fn(self, c_strz str, uint16 port) {
+        let ipv4 := resolve_ipv4(str::to_string());
+        self.*.connect(ipv4, port)
+    }
+
+    @uncert(int) connect = fn(self, string str, uint16 port) {
+        let ipv4 := resolve_ipv4(str);
+        self.*.connect(ipv4, port)
+    }
+
+    @uncert(int) send = fn(self, string payload) {
+        if var socket, connected := self.*; false {}
+        if !connected {
+            return -1, "Client not connected to endpoint yet."::err();
+        }
+
+        let data := payload.as_cstr();
+        let size := payload.len();
+        let offset := 0 as uint;
+
+        while offset < size {
+            let sent := syscall! 0x1(
+                socket,
+                data + offset,
+                size - offset
+            );
+
+            if sent <= 0 {
+                return -1, "Failed to send HTTP request."::err();
+            }
+
+            offset += sent as uint;
+        }
+
+        return offset as int, nullptr;
+    }
+}
+
+extend byte {
+    int rbbbb = fn(self, uint socket, uint N) {
+        syscall! 0x0(socket, self, N)
+    }
+}
+
+extend .[byte; N] {
+    @uncert(int) read_http = fn(self, http_client* client) {
+        if var socket, connected := client.*; false {}
+        if !connected {
+            return -1, "Client not connected to endpoint yet."::err();
+        }
+
+        return self.*[0]::rbbbb(socket, N), nullptr;
+    }
+}

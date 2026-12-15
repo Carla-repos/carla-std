@@ -1,8 +1,10 @@
-..@import("strings");
-..@import("memory");
-..@import("sys");
+@outside {..@import("strings");
+          ..@import("memory");
+          ..@import("sys");
+}
 
-const BUFF_SZ := 1024 * 1024 * 4;
+our const BUFF_SZ := 1024 * 1024 * 4;
+our const endl := \ "";
 
 using out_buff = byte*;
 extend out_buff {
@@ -346,5 +348,3 @@ void printf = fn(c_strz fmt, []dyn) {
     PRINTF_BODY
     out.deinit(out);
 }
-
-@export * except { out_until_mark, out_numeric }

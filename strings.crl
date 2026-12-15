@@ -1,4 +1,5 @@
-..@import("memory");
+@outside {..@import("memory");
+}
 
 using string = |ulong, c_strz|;
 using heap_string = string;
@@ -53,5 +54,3 @@ extend string {
         ptr
     }
 }
-
-@export *
