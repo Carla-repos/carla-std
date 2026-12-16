@@ -14,7 +14,8 @@ extend out_buff {
             size = 64 as ulong;
         }
 
-        let out := alloc(size + 24);
+        let out := alloc(40);
+        let data := alloc(size);
         let hdr := out as ulong*;
 
         hdr[0] = 0 as ulong;
@@ -23,33 +24,65 @@ extend out_buff {
         if autoflush { hdr[2] = 1 as ulong; }
         else { hdr[2] = 0 as ulong; }
 
+        hdr[3] = data as ulong;
+        hdr[4] = 0 as ulong;
+
         return out as out_buff;
     }
 
     void flush = fn(self) {
         let hdr := self.* as ulong*;
-        if hdr[0] > 0 as ulong {
-            write(1, self.* + 24, hdr[0]);
+        if hdr[4] == 0 as ulong && hdr[0] > 0 as ulong {
+            write(1, hdr[3] as byte*, hdr[0]);
             hdr[0] = 0 as ulong;
         }
     }
 
     void deinit = fn(self, []dyn) {
         self.*.flush();
+        let hdr := self.* as ulong*;
+        dump(hdr[3] as byte*);
         dump(self.*);
+    }
+}
+
+byte* out_data = fn(out_buff out) {
+    let hdr := out as ulong*;
+    return hdr[3] as byte*;
+}
+
+void out_reserve = fn(out_buff out, ulong n) {
+    let hdr := out as ulong*;
+    if hdr[0] + n > hdr[1] {
+        if hdr[4] != 0 as ulong {
+            let cap := hdr[1] * 2;
+            while cap < hdr[0] + n { cap = cap * 2; }
+
+            let old := out_data(out);
+            let data := alloc(cap);
+            let i := 0 as ulong;
+            while i < hdr[0] {
+                data[i] = old[i];
+                i++;
+            }
+            dump(old);
+
+            hdr[1] = cap;
+            hdr[3] = data as ulong;
+        } else { out.flush(); }
     }
 }
 
 void out_put = fn(out_buff out, byte* src, ulong n) {
     let hdr := out as ulong*;
 
-    if n >= hdr[1] {
+    if hdr[4] == 0 as ulong && n >= hdr[1] {
         out.flush();
         write(1, src, n);
     } else {
-        if hdr[0] + n > hdr[1] : out.flush();
+        out_reserve(out, n);
 
-        let dst := out + 24 + hdr[0];
+        let dst := out_data(out) + hdr[0];
         let i := 0 as ulong;
         while i < n {
             dst[i] = src[i];
@@ -61,10 +94,10 @@ void out_put = fn(out_buff out, byte* src, ulong n) {
 }
 
 void out_byte = fn(out_buff out, byte c) {
-    let hdr := out as ulong*;
-    if hdr[0] >= hdr[1] : out.flush();
+    out_reserve(out, 1 as ulong);
 
-    let data := out + 24;
+    let hdr := out as ulong*;
+    let data := out_data(out);
     data[hdr[0]] = c;
     hdr[0] = hdr[0] + 1;
 }
@@ -83,10 +116,10 @@ void out_cstr = fn(out_buff out, byte* p) {
 }
 
 void out_u64 = fn(out_buff out, uint64 v) {
-    let hdr := out as ulong*;
-    if hdr[0] + 21 > hdr[1] : out.flush();
+    out_reserve(out, 21 as ulong);
 
-    let data := out + 24;
+    let hdr := out as ulong*;
+    let data := out_data(out);
     let pos := hdr[0];
     let c := 0 as byte;
 
@@ -263,6 +296,13 @@ void println = fn(string msg) {
     write(1, "\n", 1);
 }
 
+void print = fn(heap_string msg) -> write(1, msg.as_cstr(), msg.len());
+
+void println = fn(heap_string msg) {
+    write(1, msg.as_cstr(), msg.len());
+    write(1, "\n", 1);
+}
+
 ulong read_until = fn(byte* buf, ulong cap, byte delim) {
     ulong len = 0 as ulong;
     byte c = 0 as byte;
@@ -308,9 +348,7 @@ void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {
     out_put(out, ptr + start, i.* - start);
 }
 
-@define PRINTF_BODY {
-    if var size, types, raw := varargs; false {}
-
+void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte* raw) {
     let ptr := fmt as byte*;
     let len := 0 as ulong;
     while ptr[len] != 0 { len++; }
@@ -322,29 +360,64 @@ void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {
         out_until_mark(out, ptr, len, &i);
         if i >= len || ptr[i] == 0 : break;
         i++;
-        if arg < size {
-            if strcmp_z(types[arg].as_cstr(), "string") == 0 {
+
+        let idx := arg;
+
+        if ptr[i] == 58 && ptr[i + 1] >= 48 && ptr[i + 1] <= 57 {
+            i++;
+            idx = 0 as ulong;
+            while ptr[i] >= 48 && ptr[i] <= 57 {
+                let digit := ptr[i] as ulong;
+                idx = idx * 10 + digit - 48;
+                i++;
+            }
+        } else { arg++; }
+
+        if idx < size {
+            if strcmp_z(types[idx].as_cstr(), "string") == 0 {
                 let ppraw := raw as string**;
-                if var sz, p := ppraw[arg].*; false {}
+                if var sz, p := ppraw[idx].*; false {}
                 out_put(out, p, sz);
             }
-            else if strcmp_z(types[arg].as_cstr(), "c_strz") == 0 {
+            else if strcmp_z(types[idx].as_cstr(), "c_strz") == 0 {
                 let ppraw := raw as c_strz*;
-                out_cstr(out, ppraw[arg] as byte*);
+                out_cstr(out, ppraw[idx] as byte*);
             }
-            else: out_numeric(out, types[arg].as_cstr(), raw, arg);
-
-            arg++;
+            else: out_numeric(out, types[idx].as_cstr(), raw, idx);
         }
     }
 }
 
+heap_string vsprintf = fn(c_strz fmt, ulong size, string* types, byte* raw) {
+    let out := out_buff.init(64 as ulong, false);
+    let hdr := out as ulong*;
+    hdr[4] = 1 as ulong;
+
+    format_into(out, fmt, size, types, raw);
+    out_byte(out, 0 as byte);
+
+    let len := hdr[0];
+    let data := out_data(out);
+    dump(out);
+
+    string.init_heap(len, data)
+}
+
+heap_string sprintf = fn(c_strz fmt, []dyn) {
+    if var size, types, raw := varargs; false {}
+    vsprintf(fmt, size, types, raw)
+}
+
 void printf = fn(out_buff out, c_strz fmt, []dyn) {
-    PRINTF_BODY
+    if var size, types, raw := varargs; false {}
+    let s := vsprintf(fmt, size, types, raw);
+    out_put(out, s.as_cstr(), s.len());
+    dump(s.as_cstr() as byte*);
 }
 
 void printf = fn(c_strz fmt, []dyn) {
-    let out := out_buff.init(512, false);
-    PRINTF_BODY
-    out.deinit(out);
+    if var size, types, raw := varargs; false {}
+    let s := vsprintf(fmt, size, types, raw);
+    write(1, s.as_cstr(), s.len());
+    dump(s.as_cstr() as byte*);
 }
