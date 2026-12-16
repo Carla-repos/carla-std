@@ -11,7 +11,7 @@ constexpr(runa: arch == x86 and os == Linux)
 { void _start = fn() { syscall! 0x1(main()); } }
 
 constexpr(runa: arch == llvm and libc == gnu) {
-    void __carla_unrecheable = fn() {
+    void __carla_unreachable = fn() {
         main();
     }
 }
