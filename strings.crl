@@ -1,8 +1,16 @@
-@outside {..@import("memory");
-}
+@outside {..@import("memory"); }
 
 using string = |ulong, c_strz|;
 using heap_string = string;
+
+extend byte {
+    bool is_space = fn(self) {
+        switch self.* as int {
+            case 10, 13, 32: return true;
+            default: return false;
+        }
+    }
+}
 
 int strcmp_z = fn(c_strz a, c_strz b) {
     ulong i = 0 as ulong;
@@ -14,7 +22,34 @@ extend c_strz {
     string to_string = fn(self) {
         let size := 0 as ulong;
         while self.*[size] != 0 { size++; }
-        return size, self.*;
+        size, self.*
+    }
+}
+
+@define STRINGS_HELPER(Ts) {
+    void chopl = fn(self) {
+        self->0.* -= 1;
+        self->1.* += 1;
+    }
+
+    void chopr = fn(self) {
+        self->0.* -= 1;
+    }
+
+    Ts trim_left = fn(self) {
+        while self->0.* > 0 && self->1.*[0].is_space() : chopl(self);
+        self.*
+    }
+
+    Ts trim_right = fn(self) {
+        while self->0.* > 0 && self->1.*[.(self->0.*) - 1].is_space() : chopr(self);
+        self.*
+    }
+
+    Ts trim = fn(self) {
+        Ts.trim_left(self);
+        Ts.trim_right(self);
+        self.*
     }
 }
 
@@ -33,6 +68,12 @@ extend heap_string {
         if var _, ptr := self.*; false {}
         ptr
     }
+
+    string to_string = fn(self) {
+        .(self as string*).*
+    }
+
+    STRINGS_HELPER(heap_string)
 }
 
 extend string {
@@ -53,4 +94,10 @@ extend string {
         if var _, ptr := self.*; false {}
         ptr
     }
+
+    string to_string = fn(self) {
+        self.*
+    }
+
+    STRINGS_HELPER(string)
 }

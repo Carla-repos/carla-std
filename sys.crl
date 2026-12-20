@@ -1,6 +1,14 @@
+extern ulong GetStdHandle = fn(int id);
+extern int WriteFile = fn(ulong file, byte* data, ulong size, ulong* done, ulong overlapped);
+
 void write = fn(int fd, byte* data, uint size) {
     constexpr(runa: os == Linux and arch == x86_64)
     {   syscall! 0x1(fd, data, size); }
+
+    constexpr(runa: os == Windows and arch == x86_64) {
+        ulong done = 0 as ulong;
+        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+    }
 
     constexpr(runa: os == llvm and arch == gnu)
     {   syscall! 0x1(fd, data, size); }

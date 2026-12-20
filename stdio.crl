@@ -379,6 +379,13 @@ void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte*
                 if var sz, p := ppraw[idx].*; false {}
                 out_put(out, p, sz);
             }
+
+            if strcmp_z(types[idx].as_cstr(), "heap_string") == 0 {
+                let ppraw := raw as heap_string**;
+                if var sz, p := ppraw[idx].*; false {}
+                out_put(out, p, sz);
+            }
+
             else if strcmp_z(types[idx].as_cstr(), "c_strz") == 0 {
                 let ppraw := raw as c_strz*;
                 out_cstr(out, ppraw[idx] as byte*);

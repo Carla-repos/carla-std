@@ -1,3 +1,6 @@
+extern byte* VirtualAlloc = fn(ulong addr, ulong size, ulong kind, ulong protect);
+extern int VirtualFree = fn(byte* addr, ulong size, ulong kind);
+
 byte* alloc = fn(ulong size) {
     constexpr(runa: os == Linux and arch == x86_64) {
         let total := size + 8;
@@ -6,6 +9,10 @@ byte* alloc = fn(ulong size) {
         base[0] = total as uint;
         let user := addr + 8;
         user as byte*
+    }
+
+    constexpr(runa: os == Windows and arch == x86_64) {
+        return VirtualAlloc(0 as ulong, size, 0x3000 as ulong, 4 as ulong);
     }
 }
 
@@ -18,5 +25,9 @@ void dump = fn(byte *ptr) {
         let len  := base[0];
 
         syscall! 0xb(addr, len);
+    }
+
+    constexpr(runa: os == Windows and arch == x86_64) {
+        VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
     }
 }

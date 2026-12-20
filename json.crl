@@ -1,0 +1,168 @@
+@outside {..@import("strings");
+          ..@import("memory");
+}
+
+-- Runtime half of `@json(value)`: the compiler walks the type of the value and calls these
+-- functions, which append to a buffer that grows. Every one takes the writer and returns it.
+--
+-- The writer is 4 ulongs: length, capacity, data, address of the value being written.
+-- `at` is always an offset in bytes from that address.
+
+extend generic_ptr {
+    generic_ptr json_begin = fn(generic_ptr value) {
+        let w := alloc(32) as ulong*;
+        w[0] = 0 as ulong;
+        w[1] = 4080 as ulong;
+        w[2] = alloc(4080) as ulong;
+        w[3] = value as ulong;
+        return w as generic_ptr;
+    }
+
+    void json_put = fn(generic_ptr writer, byte c) {
+        let w := writer as ulong*;
+
+        if w[0] == w[1] {
+            let old := w[2] as byte*;
+            let data := alloc(w[1] * 2);
+            let i := 0 as ulong;
+            while i < w[0] {
+                data[i] = old[i];
+                i++;
+            }
+            dump(old);
+            w[1] = w[1] * 2;
+            w[2] = data as ulong;
+        }
+
+        let dst := w[2] as byte*;
+        dst[w[0]] = c;
+        w[0] = w[0] + 1;
+    }
+
+    generic_ptr json_text = fn(generic_ptr writer, c_strz text) {
+        let i := 0 as ulong;
+        while text[i] != 0 {
+            generic_ptr.json_put(writer, text[i]);
+            i++;
+        }
+        return writer;
+    }
+
+    void json_digits = fn(generic_ptr writer, uint64 v) {
+        let d := 1 as uint64;
+        while v / d >= 10 { d = d * 10; }
+
+        while d > 0 {
+            generic_ptr.json_put(writer, .(v / d % 10 + 48) as byte);
+            d = d / 10;
+        }
+    }
+
+    generic_ptr json_uint = fn(generic_ptr writer, ulong at, ulong size) {
+        let w := writer as ulong*;
+        let p := w[3] + at;
+        let v := 0 as uint64;
+
+        if size == 1 { v = .(p as uint8*).* as uint64; }
+        if size == 2 { v = .(p as uint16*).* as uint64; }
+        if size == 4 { v = .(p as uint32*).* as uint64; }
+        if size == 8 { v = .(p as uint64*).*; }
+
+        generic_ptr.json_digits(writer, v);
+        return writer;
+    }
+
+    generic_ptr json_int = fn(generic_ptr writer, ulong at, ulong size) {
+        let w := writer as ulong*;
+        let p := w[3] + at;
+        let v := 0 as int64;
+
+        if size == 1 { v = .(p as int8*).* as int64; }
+        if size == 2 { v = .(p as int16*).* as int64; }
+        if size == 4 { v = .(p as int32*).* as int64; }
+        if size == 8 { v = .(p as int64*).*; }
+
+        let u := v as uint64;
+        if v < 0 {
+            generic_ptr.json_put(writer, 45 as byte);
+            u = 0 - u;
+        }
+
+        generic_ptr.json_digits(writer, u);
+        return writer;
+    }
+
+    generic_ptr json_bool = fn(generic_ptr writer, ulong at) {
+        let w := writer as ulong*;
+        let p := .(w[3] + at) as uint8*;
+        if p[0] != 0 : return generic_ptr.json_text(writer, "true");
+        return generic_ptr.json_text(writer, "false");
+    }
+
+    void json_hex = fn(generic_ptr writer, uint8 v) {
+        if v < 10 { generic_ptr.json_put(writer, .(v + 48) as byte); }
+        else { generic_ptr.json_put(writer, .(v + 87) as byte); }
+    }
+
+    -- Bytes >= 0x80 go as they are: the text is expected to be UTF-8.
+    generic_ptr json_quoted = fn(generic_ptr writer, byte* text, ulong size) {
+        generic_ptr.json_put(writer, 34 as byte);
+
+        let i := 0 as ulong;
+        while i < size {
+            let c := text[i] as uint8;
+
+            if c == 34 || c == 92 {
+                generic_ptr.json_put(writer, 92 as byte);
+                generic_ptr.json_put(writer, text[i]);
+            } else if c == 10 { generic_ptr.json_text(writer, "\\n"); }
+            else if c == 13 { generic_ptr.json_text(writer, "\\r"); }
+            else if c == 9 { generic_ptr.json_text(writer, "\\t"); }
+            else if c < 32 {
+                generic_ptr.json_text(writer, "\\u00");
+                generic_ptr.json_hex(writer, c / 16);
+                generic_ptr.json_hex(writer, c % 16);
+            } else { generic_ptr.json_put(writer, text[i]); }
+
+            i++;
+        }
+
+        generic_ptr.json_put(writer, 34 as byte);
+        return writer;
+    }
+
+    generic_ptr json_cstr = fn(generic_ptr writer, ulong at) {
+        let w := writer as ulong*;
+        let text := .(.(w[3] + at) as c_strz*).*;
+        if text as ulong == 0 : return generic_ptr.json_text(writer, "null");
+
+        let size := 0 as ulong;
+        while text[size] != 0 { size++; }
+        return generic_ptr.json_quoted(writer, text as byte*, size);
+    }
+
+    generic_ptr json_string = fn(generic_ptr writer, ulong at) {
+        let w := writer as ulong*;
+        let field := .(w[3] + at) as ulong*;
+        let size := field[0];
+        let text := field[1] as byte*;
+        if field[1] == 0 : return generic_ptr.json_text(writer, "null");
+
+        -- `sprintf` and `int64.to_string` count the final NUL in the length
+        if size > 0 {
+            if text[size - 1] == 0 { size = size - 1; }
+        }
+        return generic_ptr.json_quoted(writer, text, size);
+    }
+
+    -- The length doesn't count the NUL that is after the text.
+    heap_string json_end = fn(generic_ptr writer) {
+        generic_ptr.json_put(writer, 0 as byte);
+
+        let w := writer as ulong*;
+        let size := w[0] - 1;
+        let data := w[2] as byte*;
+        dump(writer as byte*);
+        return string.init_heap(size, data);
+    }
+}
