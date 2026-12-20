@@ -1,5 +1,7 @@
 @outside {..@import("strings");
           ..@import("memory");
+          ..@import("floats");
+          constexpr(runa: wide == 1) { ..@import("wide_text"); }
 }
 
 -- Runtime half of `@json(value)`: the compiler walks the type of the value and calls these
@@ -92,6 +94,33 @@ extend generic_ptr {
         return writer;
     }
 
+    -- JSON has no infinity and no NaN: they go as `null`
+    generic_ptr json_float = fn(generic_ptr writer, ulong at, ulong size) {
+        let w := writer as ulong*;
+        let p := w[3] + at;
+        let v := 0 as uint64;
+
+        if size == 2 { v = .(p as uint16*).* as uint64; }
+        if size == 4 { v = .(p as uint32*).* as uint64; }
+        if size == 8 { v = .(p as uint64*).*; }
+
+        let text := alloc(32);
+        let n := float_to_text(text, v, size);
+        let last := text[n - 1];
+
+        if last == 110 || last == 102 { generic_ptr.json_text(writer, "null"); }
+        else {
+            let i := 0 as ulong;
+            while i < n {
+                generic_ptr.json_put(writer, text[i]);
+                i++;
+            }
+        }
+
+        dump(text);
+        return writer;
+    }
+
     generic_ptr json_bool = fn(generic_ptr writer, ulong at) {
         let w := writer as ulong*;
         let p := .(w[3] + at) as uint8*;
@@ -164,5 +193,31 @@ extend generic_ptr {
         let data := w[2] as byte*;
         dump(writer as byte*);
         return string.init_heap(size, data);
+    }
+}
+
+-- The numbers of more than 64 bits. JSON has no limit for the digits of a number.
+@define JSON_WIDE(NAME, TEXT) {
+    generic_ptr NAME = fn(generic_ptr writer, ulong at, ulong size) {
+        let w := writer as ulong*;
+        let w_number := .(w[3] + at) as uint64*;
+        let w_text := alloc(640);
+        let w_size := TEXT;
+        let w_i := 0 as ulong;
+        let w_last := w_text[w_size - 1];
+        if w_last == 110 || w_last == 102 { generic_ptr.json_text(writer, "null"); }
+        else {
+            while w_i < w_size { generic_ptr.json_put(writer, w_text[w_i]); w_i++; }
+        }
+        dump(w_text);
+        return writer;
+    }
+}
+
+constexpr(runa: wide == 1) {
+    extend generic_ptr {
+        JSON_WIDE(json_wide_int,   wide_int_text(w_text, w_number, size, true))
+        JSON_WIDE(json_wide_uint,  wide_int_text(w_text, w_number, size, false))
+        JSON_WIDE(json_wide_float, wide_float_text(w_text, w_number, size))
     }
 }

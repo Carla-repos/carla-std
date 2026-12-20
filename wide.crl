@@ -1,0 +1,333 @@
+-- Arithmetic of float128, float256, float512 and float1024.
+--
+-- The compiler turns every operation with them into a call to one of these functions, and imports
+-- this file by itself. No processor has these floats, but Morgana has the integers of their size
+-- and of twice their size, so a product or a quotient is one operation, rounded once at the end:
+-- to the nearest, ties to even, like the floats of the processor.
+--
+-- Here a float is the integer with its bits: sign, exponent and fraction, as in IEEE 754.
+
+-- Bits from the first 1 to the last one, in the `n` words of `p`
+int wide_length = fn(uint64* p, int w_n) {
+    let w_i := w_n - 1;
+    while w_i > 0 && p[w_i] == 0 { w_i -= 1; }
+    let w_v := p[w_i];
+    let w_count := w_i * 64;
+    @for s in (32, 16, 8, 4, 2, 1) {
+        if w_v >> $s != 0 { w_v = w_v >> $s; w_count += $s; }
+    }
+    return w_count + w_v as int;
+}
+
+-- m * 2^e (and a little more, if `more`) as the bits of a float, without the sign. M is the type of m.
+@define WIDE_ROUND(F, U, FRAC, BIAS, NAME, M, WORDS) {
+extend F {
+    U NAME = fn(M w_m, int w_e, bool more) {
+        if w_m == 0 : return 0 as U;
+        let w_m_copy := w_m;
+        let w_length := wide_length(&w_m_copy as uint64*, WORDS);
+
+        let w_last := w_length + w_e - 1 - FRAC;
+        if w_last < 1 - BIAS - FRAC { w_last = 1 - BIAS - FRAC; }
+        if w_last > BIAS - FRAC : return .(BIAS * 2 + 1) as U << FRAC;
+
+        let w_kept := 0 as U;
+        let w_drop := w_last - w_e;
+        if w_drop <= 0 { w_kept = w_m as U << .(0 - w_drop) as U; }
+        else if w_drop <= w_length {
+            let w_above := w_m >> .(w_drop - 1) as M;
+            w_kept = .(w_above >> 1) as U;
+            if w_above & 1 != 0 {
+                if more || w_kept & 1 != 0 || w_above << .(w_drop - 1) as M != w_m { w_kept = w_kept + 1; }
+            }
+        }
+        return .(.(w_last + BIAS + FRAC - 1) as U << FRAC) + w_kept;
+    }
+}
+}
+
+-- F: the float. U, W, S: the integers of its size, of twice its size, and with a sign.
+@define WIDE_FLOAT(F, U, W, S, BITS, FRAC, BIAS, WORDS, WORDS2) {
+WIDE_ROUND(F, U, FRAC, BIAS, wide_round, U, WORDS)
+WIDE_ROUND(F, U, FRAC, BIAS, wide_round2, W, WORDS2)
+
+extend F {
+    U wide_infinity = fn() -> .(BIAS * 2 + 1) as U << FRAC;
+    U wide_nan = fn() -> .(BIAS * 4 + 3) as U << FRAC - 1;
+    U wide_sign = fn(U a) -> a & .(.(1 as U) << BITS - 1);
+    U wide_abs = fn(U a) -> a & .(.(.(1 as U) << BITS - 1) - 1);
+
+    int wide_exponent = fn(U a) {
+        let w_e := .(a >> FRAC) as int & BIAS * 2 + 1;
+        if w_e == 0 { w_e = 1; }
+        return w_e;
+    }
+
+    U wide_mantissa = fn(U a) {
+        let w_m := F.wide_abs(a);
+        if w_m >> FRAC == 0 : return w_m;
+        return w_m & .(.(.(1 as U) << FRAC) - 1) | .(1 as U) << FRAC;
+    }
+
+    U wide_add = fn(U a, U b) {
+        let w_x := a;
+        let w_y := b;
+        if F.wide_abs(a) < F.wide_abs(b) { w_x = b; w_y = a; }
+
+        let w_size := F.wide_abs(w_x);
+        if w_size >= F.wide_infinity() {
+            if w_size > F.wide_infinity() || w_y == w_x ^ .(.(1 as U) << BITS - 1) : return F.wide_nan();
+            return w_x;
+        }
+
+        let w_far := F.wide_exponent(w_x) - F.wide_exponent(w_y);
+        let w_big := F.wide_mantissa(w_x) << 3;
+        let w_small := F.wide_mantissa(w_y) << 3;
+        if w_far > FRAC + 4 {
+            if w_small != 0 { w_small = 1 as U; }
+        } else if w_far > 0 {
+            let w_moved := w_small >> w_far as U;
+            if w_moved << w_far as U != w_small { w_moved = w_moved | 1; }
+            w_small = w_moved;
+        }
+
+        let w_sign := F.wide_sign(w_x);
+        if w_sign == F.wide_sign(w_y) { w_big = w_big + w_small; }
+        else {
+            w_big = w_big - w_small;
+            if w_big == 0 : return w_big;
+        }
+        return F.wide_round(w_big, F.wide_exponent(w_x) - BIAS - FRAC - 3, false) | w_sign;
+    }
+
+    U wide_sub = fn(U a, U b) -> F.wide_add(a, b ^ .(.(1 as U) << BITS - 1));
+
+    U wide_mul = fn(U a, U b) {
+        let w_sign := F.wide_sign(a ^ b);
+        let w_x := F.wide_abs(a);
+        let w_y := F.wide_abs(b);
+        let w_top := F.wide_infinity();
+        if w_x >= w_top || w_y >= w_top {
+            if w_x > w_top || w_y > w_top || w_x == 0 || w_y == 0 : return F.wide_nan();
+            return w_sign | w_top;
+        }
+
+        let w_m := .(F.wide_mantissa(a) as W) * .(F.wide_mantissa(b) as W);
+        let w_e := F.wide_exponent(a) + F.wide_exponent(b) - .(BIAS + FRAC) * 2;
+        return F.wide_round2(w_m, w_e, false) | w_sign;
+    }
+
+    U wide_div = fn(U a, U b) {
+        let w_sign := F.wide_sign(a ^ b);
+        let w_x := F.wide_abs(a);
+        let w_y := F.wide_abs(b);
+        let w_top := F.wide_infinity();
+        if w_x > w_top || w_y > w_top || w_x == w_top && w_y == w_top || w_x == 0 && w_y == 0 : return F.wide_nan();
+        if w_x == w_top || w_y == 0 : return w_sign | w_top;
+        if w_y == w_top || w_x == 0 : return w_sign;
+
+        let w_m := F.wide_mantissa(a);
+        let w_by := F.wide_mantissa(b);
+        let w_up := FRAC + 3 + wide_length(&w_by as uint64*, WORDS) - wide_length(&w_m as uint64*, WORDS);
+        let w_whole := w_m as W << w_up as W;
+        let w_found := w_whole / w_by as W;
+        let w_e := F.wide_exponent(a) - F.wide_exponent(b) - w_up;
+        return F.wide_round2(w_found, w_e, w_found * w_by as W != w_whole) | w_sign;
+    }
+
+    U wide_rem = fn(U a, U b) {
+        let w_x := F.wide_abs(a);
+        let w_y := F.wide_abs(b);
+        let w_top := F.wide_infinity();
+        if w_x >= w_top || w_y > w_top || w_y == 0 : return F.wide_nan();
+        if w_x < w_y : return a;
+
+        let w_by := F.wide_mantissa(b) as W;
+        let w_left := F.wide_mantissa(a) as W % w_by;
+        let w_power := 2 as W % w_by;
+        let w_n := F.wide_exponent(a) - F.wide_exponent(b);
+        while w_n > 0 {
+            if w_n & 1 != 0 { w_left = w_left * w_power % w_by; }
+            w_power = w_power * w_power % w_by;
+            w_n = w_n >> 1;
+        }
+        return F.wide_round2(w_left, F.wide_exponent(b) - BIAS - FRAC, false) | F.wide_sign(a);
+    }
+
+    int wide_order = fn(U a, U b) {
+        let w_x := F.wide_abs(a);
+        let w_y := F.wide_abs(b);
+        let w_top := F.wide_infinity();
+        if w_x > w_top || w_y > w_top : return 8;
+        if a == b || w_x | w_y == 0 : return 2;
+        if a != w_x {
+            if b == w_y || w_x > w_y : return 1;
+            return 4;
+        }
+        if b != w_y || w_x > w_y : return 4;
+        return 1;
+    }
+
+    U wide_from_uint = fn(W w_v) -> F.wide_round2(w_v, 0, false);
+
+    U wide_from_int = fn(S w_v) {
+        if w_v < 0 : return F.wide_round2(0 as W - w_v as W, 0, false) | .(1 as U) << BITS - 1;
+        return F.wide_round2(w_v as W, 0, false);
+    }
+
+    W wide_to_int = fn(U a) {
+        let w_e := F.wide_exponent(a) - BIAS - FRAC;
+        let w_v := F.wide_mantissa(a) as W;
+        if w_e >= BITS * 2 { w_v = 0 as W; }
+        else if w_e >= 0 { w_v = w_v << w_e as W; }
+        else if w_e < 0 - FRAC { w_v = 0 as W; }
+        else { w_v = w_v >> .(0 - w_e) as W; }
+        if F.wide_sign(a) != 0 : return 0 as W - w_v;
+        return w_v;
+    }
+
+    U wide_from_float64 = fn(float64 w_x) {
+        let w_copy := w_x;
+        let w_bits := .(&w_copy as uint64*).*;
+        let w_sign := .(w_bits >> 63) as U << BITS - 1;
+        let w_e := .(w_bits >> 52) as int & 2047;
+        let w_m := w_bits & 0xFFFFFFFFFFFFF;
+        if w_e == 2047 {
+            if w_m != 0 : return F.wide_nan();
+            return w_sign | F.wide_infinity();
+        }
+        if w_e == 0 { w_e = 1; } else { w_m = w_m | 0x10000000000000; }
+        return F.wide_round(w_m as U, w_e - 1075, false) | w_sign;
+    }
+
+    uint64 wide_narrow = fn(U a, int n_frac, int n_bias) {
+        let w_sign := .(F.wide_sign(a) != 0) as uint64 << .(n_frac + wide_exponent_bits(n_bias)) as uint64;
+        let w_infinity := .(n_bias * 2 + 1) as uint64 << n_frac as uint64;
+        let w_x := F.wide_abs(a);
+        let w_top := F.wide_infinity();
+        if w_x > w_top : return w_infinity | .(1 as uint64) << .(n_frac - 1) as uint64;
+
+        let w_last := F.wide_exponent(a) - BIAS - n_frac;
+        if w_x == w_top || w_last > n_bias - n_frac : return w_sign | w_infinity;
+        if w_last < 1 - n_bias - n_frac { w_last = 1 - n_bias - n_frac; }
+
+        let w_m := F.wide_mantissa(a);
+        let w_drop := w_last - F.wide_exponent(a) + BIAS + FRAC;
+        if w_drop > FRAC + 1 : return w_sign;
+        let w_kept := .(w_m >> w_drop as U) as uint64;
+        let w_rest := w_m - .(w_kept as U << w_drop as U);
+        let w_middle := .(1 as U) << .(w_drop - 1) as U;
+        if w_rest > w_middle || w_rest == w_middle && w_kept & 1 != 0 { w_kept = w_kept + 1; }
+        return w_sign | .(.(w_last + n_bias + n_frac - 1) as uint64 << n_frac as uint64) + w_kept;
+    }
+
+    float64 wide_to_float64 = fn(U a) {
+        let w_bits := F.wide_narrow(a, 52, 1023);
+        return .(&w_bits as float64*).*;
+    }
+
+    float32 wide_to_float32 = fn(U a) {
+        let w_bits := F.wide_narrow(a, 23, 127) as uint32;
+        return .(&w_bits as float32*).*;
+    }
+
+    float16 wide_to_float16 = fn(U a) {
+        let w_bits := F.wide_narrow(a, 10, 15) as uint16;
+        return .(&w_bits as float16*).*;
+    }
+}
+}
+
+int wide_exponent_bits = fn(int bias) {
+    if bias == 15 : return 5;
+    if bias == 127 : return 8;
+    return 11;
+}
+
+WIDE_FLOAT(float128,  uint128,  uint256,  int256,  128,  112, 16383,    2,  4)
+WIDE_FLOAT(float256,  uint256,  uint512,  int512,  256,  236, 262143,   4,  8)
+WIDE_FLOAT(float512,  uint512,  uint1024, int1024, 512,  488, 4194303,  8,  16)
+WIDE_FLOAT(float1024, uint1024, uint2048, int2048, 1024, 996, 67108863, 16, 32)
+
+-- From one wide float to another: T, which rounds with ROUND an integer of the type M
+@define WIDE_TO(F, NAME, T, U, TU, M, ROUND, FRAC, BIAS, TBITS) {
+extend F {
+    TU NAME = fn(U a) {
+        let w_sign := 0 as TU;
+        if F.wide_sign(a) != 0 { w_sign = .(1 as TU) << TBITS - 1; }
+        let w_x := F.wide_abs(a);
+        if w_x > F.wide_infinity() : return T.wide_nan();
+        if w_x == F.wide_infinity() : return w_sign | T.wide_infinity();
+        return ROUND(F.wide_mantissa(a) as M, F.wide_exponent(a) - BIAS - FRAC, false) | w_sign;
+    }
+}
+}
+
+WIDE_ROUND(float128, uint128, 112, 16383,   wide_round4,  uint512,  8)
+WIDE_ROUND(float128, uint128, 112, 16383,   wide_round8,  uint1024, 16)
+WIDE_ROUND(float256, uint256, 236, 262143,  wide_round4,  uint1024, 16)
+
+WIDE_TO(float128,  wide_to_float256,  float256,  uint128,  uint256,  uint256,  float256.wide_round,  112, 16383,    256)
+WIDE_TO(float128,  wide_to_float512,  float512,  uint128,  uint512,  uint512,  float512.wide_round,  112, 16383,    512)
+WIDE_TO(float128,  wide_to_float1024, float1024, uint128,  uint1024, uint1024, float1024.wide_round,  112, 16383,    1024)
+WIDE_TO(float256,  wide_to_float128,  float128,  uint256,  uint128,  uint256,  float128.wide_round2, 236, 262143,   128)
+WIDE_TO(float256,  wide_to_float512,  float512,  uint256,  uint512,  uint512,  float512.wide_round,  236, 262143,   512)
+WIDE_TO(float256,  wide_to_float1024, float1024, uint256,  uint1024, uint1024, float1024.wide_round,  236, 262143,   1024)
+WIDE_TO(float512,  wide_to_float128,  float128,  uint512,  uint128,  uint512,  float128.wide_round4, 488, 4194303,  128)
+WIDE_TO(float512,  wide_to_float256,  float256,  uint512,  uint256,  uint512,  float256.wide_round2, 488, 4194303,  256)
+WIDE_TO(float512,  wide_to_float1024, float1024, uint512,  uint1024, uint1024, float1024.wide_round,  488, 4194303,  1024)
+WIDE_TO(float1024, wide_to_float128,  float128,  uint1024, uint128,  uint1024, float128.wide_round8, 996, 67108863, 128)
+WIDE_TO(float1024, wide_to_float256,  float256,  uint1024, uint256,  uint1024, float256.wide_round4, 996, 67108863, 256)
+WIDE_TO(float1024, wide_to_float512,  float512,  uint1024, uint512,  uint1024, float512.wide_round2, 996, 67108863, 512)
+
+-- With the integers that are bigger than twice the float
+@define WIDE_BIG(F, U, BITS, FRAC, BIAS) {
+WIDE_ROUND(F, U, FRAC, BIAS, wide_round_big, uint2048, 32)
+
+extend F {
+    U wide_from_uint_big = fn(uint2048 w_v) -> F.wide_round_big(w_v, 0, false);
+
+    U wide_from_int_big = fn(int2048 w_v) {
+        if w_v < 0 : return F.wide_round_big(0 as uint2048 - w_v as uint2048, 0, false) | .(1 as U) << BITS - 1;
+        return F.wide_round_big(w_v as uint2048, 0, false);
+    }
+
+    uint2048 wide_to_int_big = fn(U a) {
+        let w_e := F.wide_exponent(a) - BIAS - FRAC;
+        let w_v := F.wide_mantissa(a) as uint2048;
+        if w_e >= 2048 { w_v = 0 as uint2048; }
+        else if w_e >= 0 { w_v = w_v << w_e as uint2048; }
+        else if w_e < 0 - FRAC { w_v = 0 as uint2048; }
+        else { w_v = w_v >> .(0 - w_e) as uint2048; }
+        if F.wide_sign(a) != 0 : return 0 as uint2048 - w_v;
+        return w_v;
+    }
+}
+}
+
+WIDE_BIG(float128, uint128, 128, 112, 16383)
+WIDE_BIG(float256, uint256, 256, 236, 262143)
+WIDE_BIG(float512, uint512, 512, 488, 4194303)
+
+-- From an integer to a float of up to 64 bits, through this one. The bits that it can't hold
+-- only turn its last bit on, so rounding twice gives the same as rounding once
+@define WIDE_ODD(M, S, WORDS, FROM_UINT, FROM_INT, UNSIGNED) {
+extend float128 {
+    uint128 FROM_UINT = fn(M v) {
+        let w_v := v;
+        let w_drop := wide_length(&w_v as uint64*, WORDS) - 113;
+        if w_drop <= 0 : return float128.wide_round(v as uint128, 0, false);
+        let w_kept := v >> w_drop as M;
+        if w_kept << w_drop as M != v { w_kept = w_kept | 1; }
+        return float128.wide_round(w_kept as uint128, w_drop, false);
+    }
+
+    uint128 FROM_INT = fn(S v) {
+        if v < 0 : return UNSIGNED(0 as M - v as M) | .(1 as uint128) << 127;
+        return UNSIGNED(v as M);
+    }
+}
+}
+
+WIDE_ODD(uint256,  int256,  4,  wide_odd_from_uint,     wide_odd_from_int,     float128.wide_odd_from_uint)
+WIDE_ODD(uint2048, int2048, 32, wide_odd_from_uint_big, wide_odd_from_int_big, float128.wide_odd_from_uint_big)

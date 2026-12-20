@@ -1,0 +1,242 @@
+@outside { ..@import("memory"); }
+
+-- Text of a float: the shortest decimal that reads back as the same number (`0.1`, not
+-- `0.1000000000000000055`). It is the algorithm of Steele & White / Dragon4: exact, with
+-- integers of 36 digits in base 2^32, each one in its own uint64 (a float64 needs up to 1079 bits).
+
+-- big = big * by
+void float_big_mul = fn(uint64* big, uint64 by) {
+    let f_carry := 0 as uint64;
+    let i := 0 as ulong;
+    while i < 36 {
+        let v := big[i] * by + f_carry;
+        big[i] = v & 0xFFFFFFFF;
+        f_carry = v >> 32;
+        i++;
+    }
+}
+
+-- big = value * 2^shift, for a big that is zero
+void float_big_set = fn(uint64* big, uint64 value, ulong shift) {
+    let f_left := shift;
+    big[0] = value & 0xFFFFFFFF;
+    big[1] = value >> 32;
+    while f_left >= 24 {
+        float_big_mul(big, 16777216 as uint64);
+        f_left = f_left - 24;
+    }
+    float_big_mul(big, .(1 as uint64) << f_left);
+}
+
+-- Compares a + b with c: -1, 0 or 1
+int float_big_cmp = fn(uint64* a, uint64* b, uint64* c) {
+    let f_carry := 0 as uint64;
+    let f_result := 0;
+    let i := 0 as ulong;
+    while i < 36 {
+        let v := a[i] + b[i] + f_carry;
+        f_carry = v >> 32;
+        v = v & 0xFFFFFFFF;
+        if v < c[i] { f_result = -1; }
+        if v > c[i] { f_result = 1; }
+        i++;
+    }
+    return f_result;
+}
+
+-- a = a - b, for a >= b
+void float_big_sub = fn(uint64* a, uint64* b) {
+    let f_borrow := 0 as uint64;
+    let i := 0 as ulong;
+    while i < 36 {
+        let v := a[i] - b[i] - f_borrow;
+        a[i] = v & 0xFFFFFFFF;
+        f_borrow = v >> 63;
+        i++;
+    }
+}
+
+-- Writes the digits of mant * 2^exp and returns how many, and where the point goes.
+-- `edge`: the number below is at half the distance of the one above (mant is a power of 2).
+|ulong, int| float_digits = fn(byte* f_digits, uint64 f_mant, int f_exp, bool f_edge) {
+    let f_memory := alloc(36 * 8 * 5) as uint64*;    -- all zeros
+    let num  := f_memory;
+    let den  := f_memory + 36;
+    let up   := f_memory + 72;
+    let f_down := f_memory + 108;
+    let f_zero := f_memory + 144;
+
+    let f_extra := 1 as ulong;
+    if f_edge { f_extra = 2 as ulong; }
+
+    -- number = num / den; half of the distance to its neighbours = up / den and down / den
+    if f_exp >= 0 {
+        float_big_set(num, f_mant, f_exp as ulong + f_extra);
+        float_big_set(den, 1 as uint64, f_extra);
+        float_big_set(up, 1 as uint64, f_exp as ulong + f_extra - 1);
+        float_big_set(f_down, 1 as uint64, f_exp as ulong);
+    } else {
+        float_big_set(num, f_mant, f_extra);
+        float_big_set(den, 1 as uint64, .(0 - f_exp) as ulong + f_extra);
+        float_big_set(up, 1 as uint64, f_extra - 1);
+        float_big_set(f_down, 1 as uint64, 0 as ulong);
+    }
+
+    -- An even number also owns the two halfway points
+    let f_own := 0;
+    if f_mant % 2 == 0 { f_own = 1; }
+
+    let f_point := 0;
+    while float_big_cmp(num, up, den) + f_own > 0 {
+        float_big_mul(den, 10 as uint64);
+        f_point++;
+    }
+
+    -- The first digit cannot be a zero
+    let f_searching := true;
+    while f_searching {
+        float_big_mul(num, 10 as uint64);
+        float_big_mul(up, 10 as uint64);
+        float_big_mul(f_down, 10 as uint64);
+        if float_big_cmp(num, up, den) + f_own > 0 { f_searching = false; }
+        else { f_point -= 1; }
+    }
+
+    let f_count := 0 as ulong;
+    let f_running := true;
+    while f_running {
+        let f_digit := 48;
+        while float_big_cmp(num, f_zero, den) >= 0 {
+            float_big_sub(num, den);
+            f_digit++;
+        }
+
+        let low  := float_big_cmp(num, f_zero, f_down) < f_own;
+        let f_high := float_big_cmp(num, up, den) + f_own > 0;
+
+        if low || f_high {
+            f_running = false;
+            if f_high {
+                if low {
+                    -- The nearest of the two, or the even one
+                    let f_tie := float_big_cmp(num, num, den);
+                    if f_tie > 0 || f_tie == 0 && f_digit % 2 == 1 { f_digit++; }
+                }
+                else { f_digit++; }
+            }
+        } else {
+            float_big_mul(num, 10 as uint64);
+            float_big_mul(up, 10 as uint64);
+            float_big_mul(f_down, 10 as uint64);
+        }
+
+        f_digits[f_count] = f_digit as byte;
+        f_count++;
+    }
+
+    dump(f_memory as byte*);
+    return f_count, f_point;
+}
+
+-- Writes a number from the byte `start` on: its digits, and the place of the point before or after
+-- the first one. Returns the new length.
+ulong float_layout = fn(byte* dst, ulong start, byte* f_digits, ulong f_count, int f_point) {
+    let n := start;
+    let i := 0 as ulong;
+
+    if f_point > 16 || f_point < -3 {
+        dst[n] = f_digits[0];
+        n++;
+        if f_count > 1 {
+            dst[n] = 46;
+            n++;
+            i++;
+            while i < f_count { dst[n] = f_digits[i]; n++; i++; }
+        }
+
+        dst[n] = 101;
+        n++;
+        let f_e := f_point - 1;
+        if f_e < 0 { dst[n] = 45; n++; f_e = 0 - f_e; }
+        let f_unit := 1;
+        while f_e / f_unit >= 10 { f_unit = f_unit * 10; }
+        while f_unit > 0 {
+            dst[n] = .(f_e / f_unit % 10 + 48) as byte;
+            n++;
+            f_unit = f_unit / 10;
+        }
+    } else {
+        let f_at := f_point;
+        if f_point <= 0 {
+            dst[n] = 48; dst[n + 1] = 46;
+            n += 2;
+            while f_at < 0 { dst[n] = 48; n++; f_at++; }
+            while i < f_count { dst[n] = f_digits[i]; n++; i++; }
+        } else {
+            while f_at > 0 {
+                if i < f_count { dst[n] = f_digits[i]; i++; }
+                else { dst[n] = 48; }
+                n++;
+                f_at -= 1;
+            }
+            dst[n] = 46;
+            n++;
+            if i >= f_count { dst[n] = 48; n++; }
+            while i < f_count { dst[n] = f_digits[i]; n++; i++; }
+        }
+    }
+    return n;
+}
+
+-- Text of the float of `size` bytes whose bits are `bits`, without a final NUL. It needs up to
+-- 25 bytes. Returns the length.
+--
+--     1.0   0.1   -2.5   1e16   1.5e-7   inf   -inf   nan
+ulong float_to_text = fn(byte* dst, uint64 bits, ulong size) {
+    let f_frac_bits := 52 as ulong;
+    let f_exp_mask := 2047 as uint64;
+    if size == 4 { f_frac_bits = 23 as ulong; f_exp_mask = 255 as uint64; }
+    if size == 2 { f_frac_bits = 10 as ulong; f_exp_mask = 31 as uint64; }
+
+    let f_hidden := .(1 as uint64) << f_frac_bits;
+    let f_mant := bits & .(f_hidden - 1);
+    let f_exp := .(bits >> f_frac_bits) & f_exp_mask;
+    let n := 0 as ulong;
+
+    if f_exp == f_exp_mask && f_mant != 0 {
+        dst[0] = 110; dst[1] = 97; dst[2] = 110;
+        return 3 as ulong;
+    }
+
+    if .(bits >> .(size * 8 - 1)) & 1 != 0 { dst[0] = 45; n++; }
+
+    if f_exp == f_exp_mask {
+        dst[n] = 105; dst[n + 1] = 110; dst[n + 2] = 102;
+        return n + 3;
+    }
+
+    if f_exp == 0 && f_mant == 0 {
+        dst[n] = 48; dst[n + 1] = 46; dst[n + 2] = 48;
+        return n + 3;
+    }
+
+    let f_edge := false;
+    if f_exp == 0 { f_exp = 1 as uint64; }
+    else {
+        if f_mant == 0 && f_exp > 1 { f_edge = true; }
+        f_mant = f_mant + f_hidden;
+    }
+
+    let f_digits := alloc(24);
+    let f_power := f_exp as int - .(f_exp_mask / 2) as int - f_frac_bits as int;
+    let f_count := 0 as ulong;
+    let f_point := 0;
+    if var c, p := float_digits(f_digits, f_mant, f_power, f_edge); true {
+        f_count = c;
+        f_point = p;
+    }
+
+    n = float_layout(dst, n, f_digits, f_count, f_point);
+    dump(f_digits);
+    return n;
+}

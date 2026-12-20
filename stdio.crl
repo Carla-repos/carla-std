@@ -1,6 +1,8 @@
 @outside {..@import("strings");
           ..@import("memory");
           ..@import("sys");
+          ..@import("floats");
+          constexpr(runa: wide == 1) { ..@import("wide_text"); }
 }
 
 our const BUFF_SZ := 1024 * 1024 * 4;
@@ -148,6 +150,13 @@ void out_i64 = fn(out_buff out, int64 v) {
     out_u64(out, u);
 }
 
+void out_float = fn(out_buff out, uint64 bits, ulong size) {
+    out_reserve(out, 32 as ulong);
+
+    let hdr := out as ulong*;
+    hdr[0] = hdr[0] + float_to_text(out_data(out) + hdr[0], bits, size);
+}
+
 void print = fn(out_buff out, c_strz msg) {
     out_cstr(out, msg as byte*);
 }
@@ -253,6 +262,24 @@ extend uint64 {
     PRINT_METHOD
 }
 
+-- The length of `to_string` does not count the NUL that is after the text.
+@define FLOAT_METHODS(BITS, SIZE) {
+    heap_string to_string = fn(self) {
+        let text := alloc(32);
+        let size := float_to_text(text, .(self as BITS*).* as uint64, SIZE as ulong);
+        text[size] = 0;
+        string.init_heap(size, text)
+    }
+
+    void print_to = fn(self, out_buff out) {
+        out_float(out, .(self as BITS*).* as uint64, SIZE as ulong);
+    }
+}
+
+@for t in (float16, half)   { extend $t { FLOAT_METHODS(uint16, 2) PRINT_METHOD } }
+@for t in (float32, float)  { extend $t { FLOAT_METHODS(uint32, 4) PRINT_METHOD } }
+@for t in (float64, double) { extend $t { FLOAT_METHODS(uint64, 8) PRINT_METHOD } }
+
 @for t in ( int, uint, char, bool, int8, uint8,
             byte, ibyte, ubyte, int16, uint16, short, ishort,
             ushort, int32, uint32, word, iword, uword, long,
@@ -271,7 +298,49 @@ extend uint64 {
 @for t in ( int, uint, char, bool, int8, uint8,
             byte, ibyte, ubyte, int16, uint16, short, ishort,
             ushort, int32, uint32, word, iword, uword, long,
-            ilong, ulong) { NUM_PRINT($t) }
+            ilong, ulong, float16, half, float32, float, float64, double) { NUM_PRINT($t) }
+
+-- The numbers of more than 64 bits. A program without them doesn't carry this.
+@define WIDE_METHODS(TEXT) {
+    heap_string to_string = fn(self) {
+        let w_text := alloc(640);
+        let w_size := TEXT;
+        w_text[w_size] = 0;
+        string.init_heap(w_size, w_text)
+    }
+
+    void print_to = fn(self, out_buff out) {
+        let w_text := alloc(640);
+        out_put(out, w_text, TEXT);
+        dump(w_text);
+    }
+}
+
+@define WIDE_INT(T, SIZE, SIGNED) {
+    extend T {
+        WIDE_METHODS(wide_int_text(w_text, self as uint64*, SIZE as ulong, SIGNED))
+        PRINT_METHOD
+    }
+    NUM_PRINT(T)
+}
+
+@define WIDE_FLOAT_TEXT(T, SIZE) {
+    extend T {
+        WIDE_METHODS(wide_float_text(w_text, self as uint64*, SIZE as ulong))
+        PRINT_METHOD
+    }
+    NUM_PRINT(T)
+}
+
+constexpr(runa: wide == 1) {
+    WIDE_INT(int128,  16,  true) WIDE_INT(uint128,  16,  false)
+    WIDE_INT(int256,  32,  true) WIDE_INT(uint256,  32,  false)
+    WIDE_INT(int512,  64,  true) WIDE_INT(uint512,  64,  false)
+    WIDE_INT(int1024, 128, true) WIDE_INT(uint1024, 128, false)
+    WIDE_INT(int2048, 256, true) WIDE_INT(uint2048, 256, false)
+    WIDE_FLOAT_TEXT(float128, 16) WIDE_FLOAT_TEXT(float256,  32)
+    WIDE_FLOAT_TEXT(float512, 64) WIDE_FLOAT_TEXT(float1024, 128)
+}
 
 void print   = fn(out_buff out, int64 v)  { out_i64(out, v); }
 void println = fn(out_buff out, int64 v)  { out_i64(out, v); out_newline(out); }
@@ -323,13 +392,44 @@ ulong read_until = fn(byte* buf, ulong cap, byte delim) {
 else if strcmp_z(type, #T) == 0 : .(slot as T*)[0]::to64()::print_to(out);
 }
 
+-- `[]dyn` carries every float as a float64
+@define MAKE_FLOAT_ELSEIF(T) {
+else if strcmp_z(type, #T) == 0 { let v := .(slot as float64*)[0] as T; v::print_to(out); }
+}
+
+-- A number of more than 64 bits is behind a pointer
+@define MAKE_WIDE_IF(T) {
+if strcmp_z(type, #T) == 0 { .(slot as T**)[0].*::print_to(out); return true; }
+}
+
+constexpr(runa: wide == 1) {
+    bool out_wide = fn(out_buff out, c_strz type, byte* slot) {
+        @for t in (int128, uint128, int256, uint256, int512, uint512, int1024, uint1024,
+                   int2048, uint2048, float128, float256, float512, float1024) { MAKE_WIDE_IF($t) }
+        return false;
+    }
+}
+
+-- A program without floats doesn't carry the code that prints them
+@define OUT_FLOAT {
+    constexpr(runa: floats == 0) { out_cstr(out, "Unknown integer type" as byte*); }
+    constexpr(runa: floats == 1) {
+        if strcmp_z(type, "float64") == 0 { .(slot as float64*)[0]::print_to(out); }
+        @for t in (float16, half, float32, float, double) { MAKE_FLOAT_ELSEIF($t) }
+        else: out_cstr(out, "Unknown number type" as byte*);
+    }
+}
+
 void out_numeric = fn(out_buff out, c_strz type, byte* raw, ulong arg) {
     let slot := raw + arg * 8;
     if strcmp_z(type, "int") == 0 : .(slot as ilong*)[0]::to64()::print_to(out);
     @for t in (uint, char, bool, int8, uint8, byte, ibyte, ubyte,
                int16, uint16, short, ishort, ushort, int32, uint32,
                word, iword, uword, int64, uint64, long, ilong, ulong) { MAKE_ELSEIF($t) }
-    else: out_cstr(out, "Unknown integer type" as byte*);
+    else {
+        constexpr(runa: wide == 1) { if out_wide(out, type, slot) == false { OUT_FLOAT } }
+        constexpr(runa: wide == 0) { OUT_FLOAT }
+    }
 }
 
 void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {

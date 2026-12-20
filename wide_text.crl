@@ -1,0 +1,282 @@
+@outside { ..@import("memory"); ..@import("floats"); }
+
+-- Text of the integers and floats of more than 64 bits. The numbers come as their address and
+-- their size in bytes, and the calculations are in base 2^32, each digit in its own uint64.
+
+-- Text of an integer, without a final NUL: up to 618 bytes. Returns the length.
+ulong wide_int_text = fn(byte* dst, uint64* number, ulong size, bool has_sign) {
+    let w_words := size / 8;
+    let w_count := w_words * 2;
+    let w_digits := alloc(w_count * 8 + 640) as uint64*;
+    let w_text := .(w_digits as byte*) + w_count * 8;
+    let w_n := 0 as ulong;
+
+    let w_carry := 0 as uint64;
+    let w_flip := 0 as uint64;
+    if has_sign && number[w_words - 1] >> 63 != 0 {
+        dst[0] = 45;
+        w_n++;
+        w_flip = 0xFFFFFFFF;
+        w_carry = 1 as uint64;
+    }
+
+    let w_i := 0 as ulong;
+    while w_i < w_count {
+        let w_v := .(number[w_i / 2] >> .(w_i % 2 * 32) as uint64 & 0xFFFFFFFF ^ w_flip) + w_carry;
+        w_digits[w_i] = w_v & 0xFFFFFFFF;
+        w_carry = w_v >> 32;
+        w_i++;
+    }
+
+    let w_length := 0 as ulong;
+    let w_running := true;
+    while w_running {
+        while w_count > 1 && w_digits[w_count - 1] == 0 { w_count -= 1; }
+
+        let w_left := 0 as uint64;
+        w_i = w_count;
+        while w_i > 0 {
+            w_i -= 1;
+            w_left = .(w_left << 32) + w_digits[w_i];
+            w_digits[w_i] = w_left / 1000000000;
+            w_left = w_left % 1000000000;
+        }
+
+        w_running = w_count > 1 || w_digits[0] != 0;
+        w_i = 0 as ulong;
+        while w_running && w_i < 9 || w_left != 0 || w_length == 0 {
+            w_text[w_length] = .(w_left % 10 + 48) as byte;
+            w_left = w_left / 10;
+            w_length++;
+            w_i++;
+        }
+    }
+
+    while w_length > 0 {
+        w_length -= 1;
+        dst[w_n] = w_text[w_length];
+        w_n++;
+    }
+    dump(w_digits as byte*);
+    return w_n;
+}
+
+-- dst = src * 2^shift, without the bits that don't fit on either side
+void wide_digits_shift = fn(uint64* dst, int size, uint64* src, int src_size, int shift) {
+    let w_bits := .(shift % 32 + 32) % 32;
+    let w_from := .(shift - w_bits) / 32;
+    let w_i := 0;
+    while w_i < size {
+        let w_at := w_i - w_from;
+        let w_v := 0 as uint64;
+        if w_at >= 0 && w_at < src_size { w_v = src[w_at] << w_bits as uint64; }
+        if w_at >= 1 && w_at <= src_size { w_v = w_v | src[w_at - 1] >> .(32 - w_bits) as uint64; }
+        dst[w_i] = w_v & 0xFFFFFFFF;
+        w_i++;
+    }
+}
+
+-- a = a * b, with only the first `n` digits of the product. `product` has room for 2 * n.
+-- Returns how many digits were left out.
+int wide_digits_mul = fn(uint64* a, uint64* b, int n, uint64* product) {
+    let w_i := 0;
+    while w_i < n * 2 { product[w_i] = 0 as uint64; w_i++; }
+
+    w_i = 0;
+    while w_i < n {
+        let w_by := a[w_i];
+        if w_by != 0 {
+            let w_carry := 0 as uint64;
+            let w_j := 0;
+            while w_j < n {
+                w_carry = w_carry + w_by * b[w_j] + product[w_i + w_j];
+                product[w_i + w_j] = w_carry & 0xFFFFFFFF;
+                w_carry = w_carry >> 32;
+                w_j++;
+            }
+            product[w_i + n] = w_carry;
+        }
+        w_i++;
+    }
+
+    let w_out := n;
+    while w_out > 0 && product[w_out + n - 1] == 0 { w_out -= 1; }
+    w_i = 0;
+    while w_i < n { a[w_i] = product[w_out + w_i]; w_i++; }
+    return w_out;
+}
+
+-- a = a * 10
+void wide_digits_ten = fn(uint64* a, int n) {
+    let w_carry := 0 as uint64;
+    let w_i := 0;
+    while w_i < n {
+        w_carry = w_carry + a[w_i] * 10;
+        a[w_i] = w_carry & 0xFFFFFFFF;
+        w_carry = w_carry >> 32;
+        w_i++;
+    }
+}
+
+-- Is a + b > 1? The last of the `n` digits is the integer part, and the others the fraction.
+bool wide_digits_above_one = fn(uint64* a, uint64* b, int n) {
+    let w_carry := 0 as uint64;
+    let w_some := 0 as uint64;
+    let w_i := 0;
+    while w_i < n - 1 {
+        w_carry = w_carry + a[w_i] + b[w_i];
+        w_some = w_some | w_carry & 0xFFFFFFFF;
+        w_carry = w_carry >> 32;
+        w_i++;
+    }
+    let w_whole := a[n - 1] + b[n - 1] + w_carry;
+    return w_whole > 1 || w_whole == 1 && w_some != 0;
+}
+
+bool wide_digits_less = fn(uint64* a, uint64* b, int n) {
+    let w_i := n - 1;
+    while w_i > 0 && a[w_i] == b[w_i] { w_i -= 1; }
+    return a[w_i] < b[w_i];
+}
+
+-- Text of a float, like `float_to_text` (the shortest one that reads back as the same number):
+-- up to 330 bytes.
+--
+-- The exponent of a float1024 goes to 10^20000000, so there is no exact integer to divide here.
+-- The number is scaled to between 0 and 1 with 180 bits more than it has, and the distance to its
+-- neighbours is taken a little smaller than it is: what is lost never changes which number is read.
+ulong wide_float_text = fn(byte* dst, uint64* number, ulong size) {
+    let w_frac := 996;
+    let w_top := 134217727;
+    if size == 16 { w_frac = 112; w_top = 32767; }
+    if size == 32 { w_frac = 236; w_top = 524287; }
+    if size == 64 { w_frac = 488; w_top = 8388607; }
+
+    let w_words := .(size / 8) as int;
+    let w_high := number[w_words - 1];
+    let w_e := .(w_high >> .(w_frac % 64) as uint64) as int & w_top;
+
+    let w_n := .(w_frac + 1 + 180) / 32 + 2;
+    let w_memory := alloc(.(w_n as ulong) * 64 + 400) as uint64*;
+    let w_num  := w_memory;
+    let w_up   := w_memory + w_n as ulong;
+    let w_down := w_up + w_n as ulong;
+    let w_ten  := w_down + w_n as ulong;
+    let w_mant := w_ten + w_n as ulong;
+    let w_room := w_mant + w_n as ulong;
+    let w_digits := .(w_room as byte*) + .(w_n as ulong) * 16;
+
+    let w_zero := true;
+    let w_i := 0;
+    let w_mant_size := .(w_frac + 32) / 32;
+    while w_i < w_mant_size {
+        w_mant[w_i] = number[w_i / 2] >> .(w_i % 2 * 32) as uint64 & 0xFFFFFFFF;
+        if w_i == w_frac / 32 { w_mant[w_i] = w_mant[w_i] & .(1 << w_frac % 32) as uint64 - 1; }
+        if w_mant[w_i] != 0 { w_zero = false; }
+        w_i++;
+    }
+
+    let w_out := 0 as ulong;
+    if w_high >> 63 != 0 && .(w_e != w_top || w_zero) { dst[0] = 45; w_out++; }
+    if w_e == w_top || w_e == 0 && w_zero {
+        let w_text := "0.0";
+        if w_e == w_top { w_text = "nan"; if w_zero { w_text = "inf"; } }
+        w_i = 0;
+        while w_i < 3 { dst[w_out] = w_text[w_i]; w_out++; w_i++; }
+        dump(w_memory as byte*);
+        return w_out;
+    }
+
+    let w_edge := 0;
+    if w_zero && w_e > 1 { w_edge = 1; }
+    if w_e == 0 { w_e = 1; }
+    else { w_mant[w_frac / 32] = w_mant[w_frac / 32] | .(1 << w_frac % 32) as uint64; }
+    w_e = w_e - w_top / 2 - w_frac;
+
+    -- The place of the point: 10^(point - 1) <= number < 10^point, or one more than that
+    let w_length := w_mant_size * 32;
+    while w_mant[.(w_length - 1) / 32] >> .(.(w_length - 1) % 32) as uint64 & 1 == 0 { w_length -= 1; }
+    let w_tens := .(.(w_length + w_e) as int64) * 1292913986 + 0x4000000000000000;
+    let w_point := .(w_tens >> 32) as int - 0x40000000 + 1;
+
+    -- up = 10^-point * 2^shift, from its squares
+    let w_shift := 0;
+    let w_ten_shift := 0;
+    let w_left := w_point;
+    w_up[0] = 1 as uint64;
+    if w_point < 0 { w_left = 0 - w_point; w_ten[0] = 10 as uint64; }
+    else {
+        w_i = 0;
+        while w_i < w_n { w_ten[w_i] = 0xCCCCCCCC; w_i++; }
+        w_ten_shift = 0 - w_n * 32 - 3;
+    }
+    while w_left > 0 {
+        if w_left & 1 != 0 {
+            w_shift = w_shift + w_ten_shift + wide_digits_mul(w_up, w_ten, w_n, w_room) * 32;
+        }
+        w_left = w_left >> 1;
+        if w_left > 0 {
+            w_ten_shift = w_ten_shift * 2 + wide_digits_mul(w_ten, w_ten, w_n, w_room) * 32;
+        }
+    }
+
+    -- num = number / 10^point; up and down = half of the distance to the neighbours
+    w_i = 0;
+    while w_i < w_n { w_num[w_i] = w_up[w_i]; w_i++; }
+    let w_num_shift := w_shift + wide_digits_mul(w_num, w_mant, w_n, w_room) * 32;
+    let w_fixed := .(w_n - 1) * 32 + w_e;
+    wide_digits_shift(w_room, w_n, w_num, w_n, w_num_shift + w_fixed);
+    w_i = 0;
+    while w_i < w_n { w_num[w_i] = w_room[w_i]; w_ten[w_i] = w_up[w_i]; w_i++; }
+    wide_digits_shift(w_up, w_n, w_ten, w_n, w_shift + w_fixed - 1);
+    wide_digits_shift(w_down, w_n, w_ten, w_n, w_shift + w_fixed - 1 - w_edge);
+
+    -- The margin that covers what was rounded
+    for let w_margin: 0..2 {
+        let w_side := w_up;
+        if w_margin == 1 { w_side = w_down; }
+        wide_digits_shift(w_room, w_n, w_side, w_n, -100);
+        let w_borrow := 1 as uint64;
+        w_i = 0;
+        while w_i < w_n {
+            let w_v := w_side[w_i] - w_room[w_i] - w_borrow;
+            w_side[w_i] = w_v & 0xFFFFFFFF;
+            w_borrow = w_v >> 63;
+            w_i++;
+        }
+    }
+
+    w_i = 0;
+    while w_i < w_n { w_ten[w_i] = w_num[w_i]; w_mant[w_i] = w_up[w_i]; w_i++; }
+    wide_digits_ten(w_ten, w_n);
+    wide_digits_ten(w_mant, w_n);
+    if !wide_digits_above_one(w_ten, w_mant, w_n) {
+        wide_digits_ten(w_num, w_n);
+        wide_digits_ten(w_up, w_n);
+        wide_digits_ten(w_down, w_n);
+        w_point -= 1;
+    }
+
+    let w_count := 0 as ulong;
+    let w_running := true;
+    while w_running {
+        wide_digits_ten(w_num, w_n);
+        wide_digits_ten(w_up, w_n);
+        wide_digits_ten(w_down, w_n);
+        let w_digit := w_num[w_n - 1] + 48;
+        w_num[w_n - 1] = 0 as uint64;
+
+        let w_low  := wide_digits_less(w_num, w_down, w_n);
+        let w_over := wide_digits_above_one(w_num, w_up, w_n);
+        if w_low || w_over {
+            w_running = false;
+            if w_over && .(!w_low || w_num[w_n - 2] >= 0x80000000) { w_digit++; }
+        }
+        w_digits[w_count] = w_digit as byte;
+        w_count++;
+    }
+
+    w_out = float_layout(dst, w_out, w_digits, w_count, w_point);
+    dump(w_memory as byte*);
+    return w_out;
+}
