@@ -177,7 +177,7 @@ extend generic_ptr {
         let text := field[1] as byte*;
         if field[1] == 0 : return generic_ptr.json_text(writer, "null");
 
-        -- `sprintf` and `int64.to_string` count the final NUL in the length
+        -- a string that counts its final NUL in the length (as `sprintf` and `int64.to_string` did)
         if size > 0 {
             if text[size - 1] == 0 { size = size - 1; }
         }

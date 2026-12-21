@@ -200,6 +200,7 @@ TO64(long,   int64, long)
     }
 }
 
+-- The length of `to_string` does not count the NUL that is after the text (as everywhere).
 extend int64 {
     heap_string to_string = fn(self) {
         let allocation := alloc(21);
@@ -226,7 +227,7 @@ extend int64 {
         }
 
         allocation[size] = 0;
-        string.init_heap(size + 1, allocation)
+        string.init_heap(size, allocation)
     }
 
     void print_to = fn(self, out_buff out) { out_i64(out, self.*); }
@@ -254,7 +255,7 @@ extend uint64 {
         }
 
         allocation[size] = 0;
-        string.init_heap(size + 1, allocation)
+        string.init_heap(size, allocation)
     }
 
     void print_to = fn(self, out_buff out) { out_u64(out, self.*); }
@@ -506,7 +507,8 @@ heap_string vsprintf = fn(c_strz fmt, ulong size, string* types, byte* raw) {
     format_into(out, fmt, size, types, raw);
     out_byte(out, 0 as byte);
 
-    let len := hdr[0];
+    -- the NUL stays after the text (as_cstr), but isn't part of it
+    let len := hdr[0] - 1;
     let data := out_data(out);
     dump(out);
 
