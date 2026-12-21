@@ -10,11 +10,15 @@ constexpr(runa: arch == x86_64 and os == Linux)
 constexpr(runa: arch == x86_64 and os == Windows)
 { int _start = fn() { return main(); } }
 
+constexpr(runa: arch == aarch64 and os ~= Windows)
+{ void _start = fn() { syscall! 0x5D(main()); } }
+
+constexpr(runa: arch == aarch64 and os == Windows)
+{ int _start = fn() { return main(); } }
+
 constexpr(runa: arch == x86 and os == Linux)
 { void _start = fn() { syscall! 0x1(main()); } }
 
-constexpr(runa: arch == llvm and libc == gnu) {
-    void __carla_unreachable = fn() {
-        main();
-    }
-}
+-- llvm: the entry without a libc (`ld -e __carla_start`); with glibc, its crt1 calls main.
+constexpr(runa: arch == llvm)
+{ int __carla_start = fn() { return main(); } }

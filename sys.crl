@@ -1,6 +1,14 @@
 extern ulong GetStdHandle = fn(int id);
 extern int WriteFile = fn(ulong file, byte* data, ulong size, ulong* done, ulong overlapped);
 
+-- llvm on a microcontroller (--larch:<chip>): the board support that Morgana puts in the program
+-- (llvm/boards): the UART of the chip, or the console of ESP-IDF. Every fd goes there.
+extern void __carla_board_write = fn(byte* data, uint size);
+
+-- ESP32 (xtensa_lx7, an ESP-IDF app): the console of the IDF, one byte at a time
+constexpr(runa: arch == xtensa_lx7)
+{   extern int esp_rom_output_tx_one_char = fn(byte c); }
+
 void write = fn(int fd, byte* data, uint size) {
     constexpr(runa: os == Linux and arch == x86_64)
     {   syscall! 0x1(fd, data, size); }
@@ -10,11 +18,51 @@ void write = fn(int fd, byte* data, uint size) {
         WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
     }
 
-    constexpr(runa: os == llvm and arch == gnu)
+    constexpr(runa: arch == aarch64 and os ~= Windows)
+    {   syscall! 0x40(fd, data, size); }
+
+    constexpr(runa: arch == aarch64 and os == Windows) {
+        ulong done = 0 as ulong;
+        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+    }
+
+    constexpr(runa: arch == llvm and os == Linux and larch == x86_64)
     {   syscall! 0x1(fd, data, size); }
+
+    constexpr(runa: arch == llvm and os == Linux and larch ~= x86_64)
+    {   syscall! 0x40(fd, data, size); }
+
+    constexpr(runa: arch == llvm and os == Windows) {
+        ulong done = 0 as ulong;
+        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+    }
+
+    constexpr(runa: arch == llvm and os == NO_OS)
+    {   __carla_board_write(data, size); }
+
+    constexpr(runa: arch == xtensa_lx7) {
+        uint i = 0 as uint;
+        while i < size { esp_rom_output_tx_one_char(data[i]); i++; }
+    }
 }
 
 int read = fn(int fd, byte* buf, uint size) {
     constexpr(runa: os == Linux and arch == x86_64)
     {   return syscall! 0x0(fd, buf, size); }
+
+    constexpr(runa: arch == llvm and os == Linux and larch == x86_64)
+    {   return syscall! 0x0(fd, buf, size); }
+
+    constexpr(runa: arch == llvm and os == Linux and larch ~= x86_64)
+    {   return syscall! 0x3F(fd, buf, size); }
+
+    -- a microcontroller has no input yet: end of file
+    constexpr(runa: arch == llvm and os == NO_OS)
+    {   return 0; }
+
+    constexpr(runa: arch == xtensa_lx7)
+    {   return 0; }
+
+    constexpr(runa: arch == aarch64 and os ~= Windows)
+    {   return syscall! 0x3F(fd, buf, size); }
 }

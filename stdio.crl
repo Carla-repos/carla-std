@@ -5,7 +5,7 @@
           constexpr(runa: wide == 1) { ..@import("wide_text"); }
 }
 
-our const BUFF_SZ := 1024 * 1024 * 4;
+our const BUFF_SZ := 4194304 as ulong;   -- 4 MiB
 our const endl := \ "";
 
 using out_buff = byte*;
@@ -474,21 +474,24 @@ void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte*
         } else { arg++; }
 
         if idx < size {
+            -- every argument has a slot of 8 bytes, also a pointer of 4 (on a microcontroller)
+            let slot := raw + idx * 8;
+
             if strcmp_z(types[idx].as_cstr(), "string") == 0 {
-                let ppraw := raw as string**;
-                if var sz, p := ppraw[idx].*; false {}
+                let ppraw := slot as string**;
+                if var sz, p := ppraw[0].*; false {}
                 out_put(out, p, sz);
             }
 
             if strcmp_z(types[idx].as_cstr(), "heap_string") == 0 {
-                let ppraw := raw as heap_string**;
-                if var sz, p := ppraw[idx].*; false {}
+                let ppraw := slot as heap_string**;
+                if var sz, p := ppraw[0].*; false {}
                 out_put(out, p, sz);
             }
 
             else if strcmp_z(types[idx].as_cstr(), "c_strz") == 0 {
-                let ppraw := raw as c_strz*;
-                out_cstr(out, ppraw[idx] as byte*);
+                let ppraw := slot as c_strz*;
+                out_cstr(out, ppraw[0] as byte*);
             }
             else: out_numeric(out, types[idx].as_cstr(), raw, idx);
         }
