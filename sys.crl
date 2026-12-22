@@ -18,8 +18,11 @@ void write = fn(int fd, byte* data, uint size) {
         WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
     }
 
-    constexpr(runa: arch == aarch64 and os ~= Windows)
+    constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)
     {   syscall! 0x40(fd, data, size); }
+
+    constexpr(runa: arch == aarch64 and os == Darwin)
+    {   syscall! 0x4(fd, data, size); }
 
     constexpr(runa: arch == aarch64 and os == Windows) {
         ulong done = 0 as ulong;
@@ -63,6 +66,9 @@ int read = fn(int fd, byte* buf, uint size) {
     constexpr(runa: arch == xtensa_lx7)
     {   return 0; }
 
-    constexpr(runa: arch == aarch64 and os ~= Windows)
+    constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)
     {   return syscall! 0x3F(fd, buf, size); }
+
+    constexpr(runa: arch == aarch64 and os == Darwin)
+    {   return syscall! 0x3(fd, buf, size); }
 }

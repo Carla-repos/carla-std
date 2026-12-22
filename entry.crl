@@ -10,8 +10,12 @@ constexpr(runa: arch == x86_64 and os == Linux)
 constexpr(runa: arch == x86_64 and os == Windows)
 { int _start = fn() { return main(); } }
 
-constexpr(runa: arch == aarch64 and os ~= Windows)
+constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)
 { void _start = fn() { syscall! 0x5D(main()); } }
+
+-- macOS (XNU): the BSD numbers, in x16 (Morgana's aarch64-darwin); exit is 1
+constexpr(runa: arch == aarch64 and os == Darwin)
+{ void _start = fn() { syscall! 0x1(main()); } }
 
 constexpr(runa: arch == aarch64 and os == Windows)
 { int _start = fn() { return main(); } }
