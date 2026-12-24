@@ -1,0 +1,52 @@
+-- Runtime half of `@setfield` and `@getfield`: a member found by a name that only exists at run
+-- time. The compiler writes the table, a text with `offset;size;name` for each member that has
+-- the type of the value.
+
+extend generic_ptr {
+    -- The address of the member, or 0
+    ulong reflect_find = fn(generic_ptr r_base, c_strz r_name, c_strz r_table) {
+        let t := r_table as uint8*;
+        let r_text := r_name as uint8*;
+        if r_text as ulong == 0 : return 0 as ulong;
+
+        let i := 0 as ulong;
+        while t[i] != 0 {
+            let r_offset := 0 as ulong;
+            while t[i] != 59 { r_offset = r_offset * 10 + .(t[i] as ulong) - 48; i++; }
+            i++;
+
+            let r_size := 0 as ulong;
+            while t[i] != 59 { r_size = r_size * 10 + .(t[i] as ulong) - 48; i++; }
+            i++;
+
+            let n := 0 as ulong;
+            while n < r_size && r_text[n] == t[i + n] { n++; }
+            if n == r_size {
+                if r_text[n] == 0 : return r_base as ulong + r_offset;
+            }
+            i = i + r_size;
+        }
+        return 0 as ulong;
+    }
+
+    void reflect_copy = fn(ulong r_to, ulong r_from, ulong r_size) {
+        let r_dst := r_to as byte*;
+        let r_src := r_from as byte*;
+        let i := 0 as ulong;
+        while i < r_size { r_dst[i] = r_src[i]; i++; }
+    }
+
+    bool reflect_set = fn(generic_ptr r_base, c_strz r_name, c_strz r_table, generic_ptr r_value, ulong r_size) {
+        let r_field := generic_ptr.reflect_find(r_base, r_name, r_table);
+        if r_field == 0 : return false;
+        generic_ptr.reflect_copy(r_field, r_value as ulong, r_size);
+        return true;
+    }
+
+    bool reflect_get = fn(generic_ptr r_base, c_strz r_name, c_strz r_table, generic_ptr r_out, ulong r_size) {
+        let r_field := generic_ptr.reflect_find(r_base, r_name, r_table);
+        if r_field == 0 : return false;
+        generic_ptr.reflect_copy(r_out as ulong, r_field, r_size);
+        return true;
+    }
+}

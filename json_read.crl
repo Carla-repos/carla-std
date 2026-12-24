@@ -1,0 +1,907 @@
+@outside {..@import("strings");
+          ..@import("memory");
+}
+
+-- Runtime half of `@json(text, T)`: the compiler writes the type as a text, the schema, and these
+-- functions follow it while they read (its format is in `builtin/json_read.rs`, in the compiler).
+--
+-- The reader is 8 ulongs:
+--   0: the byte we are at      2: address of the text     4: the byte of the error
+--   1: length of the text      3: the error, or 0         5: how deep a skipped value is
+--   6: where we are in the schema (an address)            7: memory for the floats, or 0
+
+-- The functions that return a `bool` without a comment on it say whether there is no error yet.
+
+void json_fail = fn(generic_ptr j_reader, c_strz j_error) {
+    let r := j_reader as ulong*;
+    if r[3] == 0 {
+        r[3] = j_error as ulong;
+        r[4] = r[0];
+    }
+}
+
+-- The byte we are at, or 0 at the end
+uint8 json_peek = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    if r[0] >= r[1] : return 0 as uint8;
+    let j_text := r[2] as uint8*;
+    return j_text[r[0]];
+}
+
+-- The same, after the spaces
+uint8 json_next = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let c := json_peek(j_reader);
+    while c == 32 || c == 10 || c == 13 || c == 9 {
+        r[0] = r[0] + 1;
+        c = json_peek(j_reader);
+    }
+    return c;
+}
+
+-- Skips `wanted` if it is what comes next
+bool json_word = fn(generic_ptr j_reader, c_strz j_wanted) {
+    let r := j_reader as ulong*;
+    let j_text := r[2] as uint8*;
+    let j_want := j_wanted as uint8*;
+    let i := 0 as ulong;
+    while j_want[i] != 0 {
+        if r[0] + i >= r[1] : return false;
+        if j_text[r[0] + i] != j_want[i] : return false;
+        i++;
+    }
+    r[0] = r[0] + i;
+    return true;
+}
+
+-- The kind of the schema we are at
+uint8 json_kind = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let s := r[6] as uint8*;
+    r[6] = r[6] + 1;
+    return s[0];
+}
+
+-- A number of the schema, and its `;`
+ulong json_count = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let s := r[6] as uint8*;
+    let v := 0 as ulong;
+    let i := 0 as ulong;
+    while s[i] != 59 { v = v * 10 + .(s[i] as ulong) - 48; i++; }
+    r[6] = r[6] + i + 1;
+    return v;
+}
+
+-- Puts at zero the value at `j_dst`, whose schema is at `j_schema`. With `j_free`, its strings are
+-- freed first.
+void json_clear = fn(generic_ptr j_reader, ulong j_schema, ulong j_dst, bool j_free) {
+    let r := j_reader as ulong*;
+    r[6] = j_schema;
+    let j_kind := json_kind(j_reader);
+
+    if j_kind == 91 {
+        let j_count := json_count(j_reader);
+        let j_stride := json_count(j_reader);
+        let j_inner := r[6];
+        let i := 0 as ulong;
+        while i < j_count {
+            json_clear(j_reader, j_inner, j_dst + i * j_stride, j_free);
+            i++;
+        }
+    }
+    else if j_kind == 123 || j_kind == 40 {
+        let j_count := json_count(j_reader);
+        let i := 0 as ulong;
+        while i < j_count {
+            let j_offset := json_count(j_reader);
+            let j_key := json_count(j_reader);
+            let j_size := json_count(j_reader);
+            let j_inner := r[6] + j_key;
+            json_clear(j_reader, j_inner, j_dst + j_offset, j_free);
+            r[6] = j_inner + j_size;
+            i++;
+        }
+    }
+    else if j_kind == 115 {
+        let j_field := j_dst as ulong*;
+        if j_free {
+            if j_field[1] != 0 { dump(j_field[1] as byte*); }
+        }
+        j_field[0] = 0 as ulong;
+        j_field[1] = 0 as ulong;
+    }
+    else if j_kind == 99 {
+        let j_text := j_dst as ulong*;
+        if j_free {
+            if j_text[0] != 0 { dump(j_text[0] as byte*); }
+        }
+        j_text[0] = 0 as ulong;
+    }
+    else {
+        let j_size := 1 as ulong;
+        if j_kind != 98 { j_size = json_count(j_reader); }
+        let j_bytes := j_dst as uint8*;
+        let i := 0 as ulong;
+        while i < j_size { j_bytes[i] = 0; i++; }
+    }
+}
+
+-- A digit in base 16, or 16
+uint64 json_unhex = fn(uint8 c) {
+    if c >= 48 && c <= 57 : return .(c - 48) as uint64;
+    if c >= 97 && c <= 102 : return .(c - 87) as uint64;
+    if c >= 65 && c <= 70 : return .(c - 55) as uint64;
+    return 16 as uint64;
+}
+
+-- Checks a string and goes to after it, at its closing quote + 1. The return is whether it has
+-- escapes.
+bool json_scan_string = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let j_text := r[2] as uint8*;
+    let j_escapes := false;
+    r[0] = r[0] + 1;
+
+    while r[3] == 0 {
+        if r[0] >= r[1] {
+            json_fail(j_reader, "the string doesn't end");
+            return j_escapes;
+        }
+
+        let c := j_text[r[0]];
+        if c == 34 {
+            r[0] = r[0] + 1;
+            return j_escapes;
+        }
+        if c < 32 { json_fail(j_reader, "a control character inside a string"); }
+
+        if c == 92 {
+            j_escapes = true;
+            r[0] = r[0] + 1;
+            let e := json_peek(j_reader);
+            if e == 117 {
+                let i := 0;
+                while i < 4 {
+                    r[0] = r[0] + 1;
+                    if json_unhex(json_peek(j_reader)) == 16 {
+                        json_fail(j_reader, "expected 4 hexadecimal digits after \\u");
+                        return j_escapes;
+                    }
+                    i++;
+                }
+            }
+            else if e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116 {
+                json_fail(j_reader, "invalid escape");
+            }
+        }
+        r[0] = r[0] + 1;
+    }
+    return j_escapes;
+}
+
+uint64 json_hex4 = fn(uint8* j_text) {
+    let v := 0 as uint64;
+    let i := 0;
+    while i < 4 {
+        v = v * 16 + json_unhex(j_text[i]);
+        i++;
+    }
+    return v;
+}
+
+-- Copies the inside of a string that was already checked, without its escapes. Returns the
+-- length, which is never more than the original one.
+ulong json_unescape = fn(uint8* j_dst, uint8* j_src, ulong j_size) {
+    let n := 0 as ulong;
+    let i := 0 as ulong;
+    while i < j_size {
+        let c := j_src[i];
+        i++;
+        if c != 92 { j_dst[n] = c; n++; }
+        else {
+            let e := j_src[i];
+            i++;
+            if e == 117 {
+                let j_code := json_hex4(j_src + i);
+                i = i + 4;
+
+                if j_code >= 0xD800 && j_code < 0xE000 {
+                    -- the two halves of a character; a half that is alone becomes U+FFFD
+                    let j_low := 0 as uint64;
+                    if j_code < 0xDC00 && i + 6 <= j_size {
+                        if j_src[i] == 92 && j_src[i + 1] == 117 { j_low = json_hex4(j_src + i + 2); }
+                    }
+                    if j_low >= 0xDC00 && j_low < 0xE000 {
+                        j_code = 0x10000 + .(j_code - 0xD800) * 1024 + j_low - 0xDC00;
+                        i = i + 6;
+                    }
+                    else { j_code = 0xFFFD as uint64; }
+                }
+
+                if j_code < 0x80 { j_dst[n] = j_code as uint8; n++; }
+                else if j_code < 0x800 {
+                    j_dst[n] = .(192 + j_code / 64) as uint8;
+                    j_dst[n + 1] = .(128 + j_code % 64) as uint8;
+                    n = n + 2;
+                }
+                else if j_code < 0x10000 {
+                    j_dst[n] = .(224 + j_code / 4096) as uint8;
+                    j_dst[n + 1] = .(128 + j_code / 64 % 64) as uint8;
+                    j_dst[n + 2] = .(128 + j_code % 64) as uint8;
+                    n = n + 3;
+                }
+                else {
+                    j_dst[n] = .(240 + j_code / 262144) as uint8;
+                    j_dst[n + 1] = .(128 + j_code / 4096 % 64) as uint8;
+                    j_dst[n + 2] = .(128 + j_code / 64 % 64) as uint8;
+                    j_dst[n + 3] = .(128 + j_code % 64) as uint8;
+                    n = n + 4;
+                }
+            }
+            else {
+                if e == 98 { e = 8 as uint8; }
+                if e == 102 { e = 12 as uint8; }
+                if e == 110 { e = 10 as uint8; }
+                if e == 114 { e = 13 as uint8; }
+                if e == 116 { e = 9 as uint8; }
+                j_dst[n] = e;
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+-- `j_dst` is a `c_strz`, or with `j_counted` a `string`
+bool json_read_text = fn(generic_ptr j_reader, ulong j_dst, bool j_counted) {
+    let r := j_reader as ulong*;
+    if json_peek(j_reader) != 34 {
+        json_fail(j_reader, "expected a string");
+        return false;
+    }
+
+    let j_start := r[0] + 1;
+    json_scan_string(j_reader);
+    if r[3] != 0 : return false;
+
+    let j_size := r[0] - 1 - j_start;
+    let j_data := alloc(j_size + 1);
+    j_size = json_unescape(j_data as uint8*, .(r[2] + j_start) as uint8*, j_size);
+    j_data[j_size] = 0 as byte;
+
+    let j_field := j_dst as ulong*;
+    if j_counted {
+        j_field[0] = j_size;
+        j_field[1] = j_data as ulong;
+        return false;
+    }
+
+    let i := 0 as ulong;
+    while i < j_size {
+        if j_data[i] == 0 {
+            dump(j_data);
+            r[0] = j_start;
+            json_fail(j_reader, "a c_strz can't have a NUL inside");
+            return false;
+        }
+        i++;
+    }
+    j_field[0] = j_data as ulong;
+    return r[3] == 0;
+}
+
+ulong json_scan_digits = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let n := 0 as ulong;
+    let c := json_peek(j_reader);
+    while c >= 48 && c <= 57 {
+        n++;
+        r[0] = r[0] + 1;
+        c = json_peek(j_reader);
+    }
+    if n == 0 { json_fail(j_reader, "expected a digit"); }
+    return n;
+}
+
+-- Checks a number and goes to after it. The return is whether it is an integer.
+bool json_scan_number = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let j_whole := true;
+    let c := json_peek(j_reader);
+    if c != 45 {
+        if c < 48 || c > 57 {
+            json_fail(j_reader, "expected a number");
+            return false;
+        }
+    }
+    else { r[0] = r[0] + 1; }
+
+    let j_zero := json_peek(j_reader) == 48;
+    let n := json_scan_digits(j_reader);
+    if j_zero && n > 1 { json_fail(j_reader, "a number can't start with 0"); }
+
+    if json_peek(j_reader) == 46 {
+        j_whole = false;
+        r[0] = r[0] + 1;
+        json_scan_digits(j_reader);
+    }
+
+    c = json_peek(j_reader);
+    if c == 101 || c == 69 {
+        j_whole = false;
+        r[0] = r[0] + 1;
+        c = json_peek(j_reader);
+        if c == 43 || c == 45 { r[0] = r[0] + 1; }
+        json_scan_digits(j_reader);
+    }
+    return j_whole;
+}
+
+-- An integer of any size, byte by byte (they are little-endian)
+bool json_read_int = fn(generic_ptr j_reader, ulong j_dst, ulong j_size, bool j_signed) {
+    let r := j_reader as ulong*;
+    let j_start := r[0];
+    let j_whole := json_scan_number(j_reader);
+    if r[3] != 0 : return false;
+
+    let j_last := r[0];
+    r[0] = j_start;       -- an error is at the number
+    if !j_whole {
+        json_fail(j_reader, "expected an integer");
+        return false;
+    }
+
+    let j_text := r[2] as uint8*;
+    let j_bytes := j_dst as uint8*;
+    let j_negative := j_text[j_start] == 45;
+    let i := j_start;
+    if j_negative { i++; }
+
+    while i < j_last {
+        let j_carry := .(j_text[i] as uint64) - 48;
+        let k := 0 as ulong;
+        while k < j_size {
+            j_carry = j_carry + .(j_bytes[k] as uint64) * 10;
+            j_bytes[k] = .(j_carry & 255) as uint8;
+            j_carry = j_carry >> 8;
+            k++;
+        }
+        if j_carry != 0 {
+            json_fail(j_reader, "the number doesn't fit in the type");
+            return false;
+        }
+        i++;
+    }
+
+    if j_negative {
+        let j_borrow := 0 as uint64;
+        let k := 0 as ulong;
+        while k < j_size {
+            let v := .(512 as uint64) - .(j_bytes[k] as uint64) - j_borrow;
+            j_bytes[k] = .(v & 255) as uint8;
+            j_borrow = 0 as uint64;
+            if v < 512 { j_borrow = 1 as uint64; }
+            k++;
+        }
+        -- `j_borrow` is 1 unless the number is 0; then the sign has to be there
+        if j_borrow == 1 {
+            if !j_signed || j_bytes[j_size - 1] < 128 {
+                json_fail(j_reader, "the number doesn't fit in the type");
+                return false;
+            }
+        }
+    }
+    else if j_signed && j_bytes[j_size - 1] >= 128 {
+        json_fail(j_reader, "the number doesn't fit in the type");
+        return false;
+    }
+    r[0] = j_last;
+    return r[3] == 0;
+}
+
+-- Integers of `n` digits in base 2^32, each one in its own uint64, like the ones of `floats`
+
+-- big = big * by + add
+void json_big_mul = fn(uint64* j_big, ulong n, uint64 j_by, uint64 j_add) {
+    let j_carry := j_add;
+    let i := 0 as ulong;
+    while i < n {
+        let v := j_big[i] * j_by + j_carry;
+        j_big[i] = v & 0xFFFFFFFF;
+        j_carry = v >> 32;
+        i++;
+    }
+}
+
+-- big = big * 2^bits
+void json_big_shift = fn(uint64* j_big, ulong n, ulong j_bits) {
+    let j_words := j_bits / 32;
+    if j_words > 0 {
+        let i := n;
+        while i > 0 {
+            i = i - 1;
+            if i >= j_words { j_big[i] = j_big[i - j_words]; }
+            else { j_big[i] = 0 as uint64; }
+        }
+    }
+    json_big_mul(j_big, n, .(1 as uint64) << .(j_bits % 32), 0 as uint64);
+}
+
+void json_big_half = fn(uint64* j_big, ulong n) {
+    let j_carry := 0 as uint64;
+    let i := n;
+    while i > 0 {
+        i = i - 1;
+        let v := j_big[i] + j_carry * 0x100000000;
+        j_big[i] = v >> 1;
+        j_carry = v & 1;
+    }
+}
+
+ulong json_big_bits = fn(uint64* j_big, ulong n) {
+    let i := n;
+    while i > 0 {
+        i = i - 1;
+        if j_big[i] != 0 {
+            let v := j_big[i];
+            let j_bits := i * 32;
+            while v != 0 { v = v >> 1; j_bits++; }
+            return j_bits;
+        }
+    }
+    return 0 as ulong;
+}
+
+int json_big_cmp = fn(uint64* a, uint64* b, ulong n) {
+    let i := n;
+    while i > 0 {
+        i = i - 1;
+        if a[i] < b[i] : return -1;
+        if a[i] > b[i] : return 1;
+    }
+    return 0;
+}
+
+void json_big_sub = fn(uint64* a, uint64* b, ulong n) {
+    let j_borrow := 0 as uint64;
+    let i := 0 as ulong;
+    while i < n {
+        let v := a[i] - b[i] - j_borrow;
+        a[i] = v & 0xFFFFFFFF;
+        j_borrow = v >> 63;
+        i++;
+    }
+}
+
+-- The float nearest to the number, or the even one of two (as IEEE 754 asks). The number is the
+-- fraction num / den, exact, and its bits come from a long division.
+bool json_read_float = fn(generic_ptr j_reader, ulong j_dst, ulong j_size) {
+    let r := j_reader as ulong*;
+    let j_start := r[0];
+    json_scan_number(j_reader);
+    if r[3] != 0 : return false;
+    let j_last := r[0];
+    let j_text := r[2] as uint8*;
+
+    -- bits of the fraction with the hidden one, exponent of the last bit of the smallest
+    -- number, and the bits of an infinity
+    let j_precision := 53;
+    let j_lowest := -1074;
+    let j_infinity := .(2047 as uint64) << .(52 as uint64);
+    if j_size == 4 { j_precision = 24; j_lowest = -149; j_infinity = .(255 as uint64) << .(23 as uint64); }
+    if j_size == 2 { j_precision = 11; j_lowest = -24; j_infinity = .(31 as uint64) << .(10 as uint64); }
+
+    if r[7] == 0 { r[7] = alloc(2240) as ulong; }
+    let j_num := r[7] as uint64*;
+    let j_den := j_num + 140;
+
+    -- How many digits it has without the zeros on the left, and the power of 10 that
+    -- multiplies them. After 800, a digit only matters if it isn't 0.
+    let j_negative := j_text[j_start] == 45;
+    let j_first := j_start;
+    if j_negative { j_first++; }
+
+    let j_digits := 0;
+    let j_power := 0;
+    let j_after := false;
+    let j_rest := false;
+    let i := j_first;
+    while i < j_last && j_text[i] != 101 && j_text[i] != 69 {
+        let c := j_text[i];
+        if c == 46 { j_after = true; }
+        else {
+            if j_after { j_power -= 1; }
+            if j_digits > 0 || c != 48 {
+                if j_digits < 800 { j_digits++; }
+                else {
+                    j_power++;
+                    if c != 48 { j_rest = true; }
+                }
+            }
+        }
+        i++;
+    }
+    let j_mantissa_end := i;
+
+    if i < j_last {
+        i++;
+        let j_minus := j_text[i] == 45;
+        if j_minus || j_text[i] == 43 { i++; }
+        let e := 0;
+        while i < j_last {
+            if e < 100000000 { e = e * 10 + .(j_text[i] as int) - 48; }
+            i++;
+        }
+        if j_minus { j_power -= e; } else { j_power += e; }
+    }
+    if j_rest { j_power -= 1; }
+
+    let j_kept := j_digits;
+    if j_rest { j_digits++; }
+
+    let j_bits := 0 as uint64;
+    if j_kept > 0 && j_digits + j_power > 310 { j_bits = j_infinity; }
+
+    if j_kept > 0 && j_digits + j_power > -330 && j_digits + j_power <= 310 {
+        let j_most := j_digits;
+        if j_power > 0 { j_most += j_power; }
+        if 0 - j_power > j_most { j_most = 0 - j_power; }
+        let n := .(j_most * 10 / 3 / 32 + 6) as ulong;
+
+        let k := 0 as ulong;
+        while k < n { j_num[k] = 0 as uint64; j_den[k] = 0 as uint64; k++; }
+        j_den[0] = 1 as uint64;
+
+        i = j_first;
+        let j_taken := 0;
+        while i < j_mantissa_end {
+            let c := j_text[i];
+            if c != 46 {
+                if j_taken > 0 || c != 48 {
+                    if j_taken < j_kept {
+                        json_big_mul(j_num, n, 10 as uint64, .(c as uint64) - 48);
+                        j_taken++;
+                    }
+                }
+            }
+            i++;
+        }
+        if j_rest { json_big_mul(j_num, n, 10 as uint64, 1 as uint64); }
+
+        let j_scaled := j_num;
+        let j_left := j_power;
+        if j_power < 0 { j_scaled = j_den; j_left = 0 - j_power; }
+        while j_left >= 9 {
+            json_big_mul(j_scaled, n, 1000000000 as uint64, 0 as uint64);
+            j_left -= 9;
+        }
+        while j_left > 0 {
+            json_big_mul(j_scaled, n, 10 as uint64, 0 as uint64);
+            j_left -= 1;
+        }
+
+        -- number = q * 2^exp, where q has `precision` bits, or one more
+        let j_num_bits := json_big_bits(j_num, n) as int;
+        let j_den_bits := json_big_bits(j_den, n) as int;
+        let j_exp := j_num_bits - j_den_bits - j_precision;
+        if j_exp < j_lowest { j_exp = j_lowest; }
+        if j_exp > 0 { json_big_shift(j_den, n, j_exp as ulong); }
+        else { json_big_shift(j_num, n, .(0 - j_exp) as ulong); }
+
+        let q := 0 as uint64;
+        let j_step := j_precision;
+        json_big_shift(j_den, n, j_precision as ulong);
+        while j_step >= 0 {
+            q = q * 2;
+            if json_big_cmp(j_num, j_den, n) >= 0 {
+                json_big_sub(j_num, j_den, n);
+                q = q + 1;
+            }
+            if j_step > 0 { json_big_half(j_den, n); }
+            j_step -= 1;
+        }
+
+        -- what is left, against half of the last bit
+        let j_above := 0;
+        if q >> .(j_precision as uint64) != 0 {
+            j_above = -1;
+            if q % 2 == 1 {
+                j_above = 0;
+                if json_big_bits(j_num, n) != 0 { j_above = 1; }
+            }
+            q = q / 2;
+            j_exp++;
+        } else {
+            json_big_mul(j_num, n, 2 as uint64, 0 as uint64);
+            j_above = json_big_cmp(j_num, j_den, n);
+        }
+        if j_above > 0 || j_above == 0 && q % 2 == 1 { q = q + 1; }
+
+        -- the hidden bit of `q` adds 1 to the exponent
+        j_bits = .(.(j_exp - j_lowest) as uint64 << .(.(j_precision - 1) as uint64)) + q;
+    }
+
+    if j_bits >= j_infinity {
+        r[0] = j_start;
+        json_fail(j_reader, "the number doesn't fit in the type");
+        return false;
+    }
+
+    if j_negative { j_bits = j_bits + .(.(1 as uint64) << .(j_size * 8 - 1)); }
+    if j_size == 2 { let j_to := j_dst as uint16*; j_to[0] = j_bits as uint16; }
+    if j_size == 4 { let j_to := j_dst as uint32*; j_to[0] = j_bits as uint32; }
+    if j_size == 8 { let j_to := j_dst as uint64*; j_to[0] = j_bits; }
+    return r[3] == 0;
+}
+
+-- Goes to after a value that the type doesn't have
+bool json_skip = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    let c := json_next(j_reader);
+
+    if c == 34 { json_scan_string(j_reader); return false; }
+    if c == 116 {
+        if json_word(j_reader, "true") : return false;
+    }
+    if c == 102 {
+        if json_word(j_reader, "false") : return false;
+    }
+    if c == 110 {
+        if json_word(j_reader, "null") : return false;
+    }
+
+    if c == 123 || c == 91 {
+        let j_close := c + 2;
+        r[5] = r[5] + 1;
+        if r[5] > 1000 { json_fail(j_reader, "too many values inside each other"); return false; }
+        r[0] = r[0] + 1;
+
+        let j_more := json_next(j_reader) != j_close;
+        if !j_more { r[0] = r[0] + 1; }
+        while j_more && r[3] == 0 {
+            if c == 123 { json_key(j_reader); }
+            if r[3] == 0 { json_skip(j_reader); }
+            j_more = json_more(j_reader, j_close);
+        }
+        r[5] = r[5] - 1;
+        return false;
+    }
+
+    if c == 45 || c >= 48 && c <= 57 { json_scan_number(j_reader); return false; }
+    json_fail(j_reader, "expected a value");
+    return r[3] == 0;
+}
+
+-- After a value of a list: `,` (there is another one) or the end
+bool json_more = fn(generic_ptr j_reader, uint8 j_close) {
+    let r := j_reader as ulong*;
+    if r[3] != 0 : return false;
+    let c := json_next(j_reader);
+    if c == 44 { r[0] = r[0] + 1; return true; }
+    if c == j_close { r[0] = r[0] + 1; return false; }
+    if j_close == 125 { json_fail(j_reader, "expected , or }"); }
+    else { json_fail(j_reader, "expected , or ]"); }
+    return false;
+}
+
+-- A key and its `:`. The return is whether the key has escapes.
+bool json_key = fn(generic_ptr j_reader) {
+    let r := j_reader as ulong*;
+    if json_next(j_reader) != 34 {
+        json_fail(j_reader, "expected a key");
+        return false;
+    }
+    let j_escapes := json_scan_string(j_reader);
+    if r[3] != 0 : return false;
+    if json_next(j_reader) != 58 { json_fail(j_reader, "expected :"); }
+    else { r[0] = r[0] + 1; }
+    return j_escapes;
+}
+
+-- Looks for a key in the members of an object, whose schema starts at `j_members`. Leaves the
+-- schema at the value and returns its offset + 1, or 0.
+ulong json_member = fn(generic_ptr j_reader, ulong j_members, ulong j_count, uint8* j_key, ulong j_size) {
+    let r := j_reader as ulong*;
+    r[6] = j_members;
+    let i := 0 as ulong;
+    while i < j_count {
+        let j_offset := json_count(j_reader);
+        let j_length := json_count(j_reader);
+        let j_inner := json_count(j_reader);
+        let j_name := r[6] as uint8*;
+        r[6] = r[6] + j_length;
+
+        if j_length == j_size {
+            let n := 0 as ulong;
+            while n < j_size && j_name[n] == j_key[n] { n++; }
+            if n == j_size : return j_offset + 1;
+        }
+        r[6] = r[6] + j_inner;
+        i++;
+    }
+    return 0 as ulong;
+}
+
+bool json_read_object = fn(generic_ptr j_reader, ulong j_dst) {
+    let r := j_reader as ulong*;
+    let j_count := json_count(j_reader);
+    let j_members := r[6];
+    if json_peek(j_reader) != 123 { json_fail(j_reader, "expected {"); return false; }
+    r[0] = r[0] + 1;
+
+    let j_more := json_next(j_reader) != 125;
+    if !j_more { r[0] = r[0] + 1; }
+
+    while j_more {
+        json_next(j_reader);
+        let j_start := r[0] + 1;
+        let j_escapes := json_key(j_reader);
+        if r[3] != 0 : return false;
+
+        -- the end of the key is the last quote before the `:`
+        let j_text := r[2] as uint8*;
+        let j_last := r[0] - 1;
+        while j_text[j_last] != 34 { j_last = j_last - 1; }
+
+        let j_found := 0 as ulong;
+        if j_escapes {
+            let j_key := alloc(j_last - j_start + 1);
+            let j_size := json_unescape(j_key as uint8*, j_text + j_start, j_last - j_start);
+            j_found = json_member(j_reader, j_members, j_count, j_key as uint8*, j_size);
+            dump(j_key);
+        }
+        else { j_found = json_member(j_reader, j_members, j_count, j_text + j_start, j_last - j_start); }
+
+        if j_found == 0 { json_skip(j_reader); }
+        else {
+            -- a repeated key: the last one is the one that stays
+            let j_schema := r[6];
+            json_clear(j_reader, j_schema, j_dst + j_found - 1, true);
+            json_read(j_reader, j_schema, j_dst + j_found - 1);
+        }
+        j_more = json_more(j_reader, 125 as uint8);
+    }
+    return r[3] == 0;
+}
+
+-- An array, or with `j_tuple` a tuple without names. It has to have all the values.
+bool json_read_list = fn(generic_ptr j_reader, ulong j_dst, bool j_tuple) {
+    let r := j_reader as ulong*;
+    let j_count := json_count(j_reader);
+    let j_stride := 0 as ulong;
+    if !j_tuple { j_stride = json_count(j_reader); }
+    let j_schema := r[6];
+    if json_peek(j_reader) != 91 { json_fail(j_reader, "expected ["); return false; }
+    r[0] = r[0] + 1;
+
+    let j_more := json_next(j_reader) != 93;
+    if !j_more && j_count == 0 { r[0] = r[0] + 1; }
+    let i := 0 as ulong;
+    while j_more {
+        if i == j_count { json_fail(j_reader, "too many values"); return false; }
+
+        if j_tuple {
+            r[6] = j_schema;
+            let j_offset := json_count(j_reader);
+            json_count(j_reader);
+            let j_size := json_count(j_reader);
+            let j_inner := r[6];
+            j_schema = j_inner + j_size;
+            json_read(j_reader, j_inner, j_dst + j_offset);
+        }
+        else { json_read(j_reader, j_schema, j_dst + i * j_stride); }
+
+        i++;
+        if i < j_count {
+            if r[3] != 0 : return false;
+            if json_next(j_reader) == 93 { j_more = false; }
+        }
+        if j_more { j_more = json_more(j_reader, 93 as uint8); }
+    }
+    if i < j_count { json_fail(j_reader, "too few values"); }
+    return r[3] == 0;
+}
+
+-- Reads a value to `j_dst`, which is at zero. A `null` leaves it so.
+bool json_read = fn(generic_ptr j_reader, ulong j_schema, ulong j_dst) {
+    let r := j_reader as ulong*;
+    if r[3] != 0 : return false;
+    if json_next(j_reader) == 110 {
+        if json_word(j_reader, "null") : return false;
+    }
+
+    r[6] = j_schema;
+    let j_kind := json_kind(j_reader);
+    if j_kind == 123 { json_read_object(j_reader, j_dst); }
+    else if j_kind == 40 { json_read_list(j_reader, j_dst, true); }
+    else if j_kind == 91 { json_read_list(j_reader, j_dst, false); }
+    else if j_kind == 115 { json_read_text(j_reader, j_dst, true); }
+    else if j_kind == 99 { json_read_text(j_reader, j_dst, false); }
+    else if j_kind == 98 {
+        let j_to := j_dst as uint8*;
+        if json_word(j_reader, "true") { j_to[0] = 1; }
+        else if !json_word(j_reader, "false") {
+            json_fail(j_reader, "expected true or false");
+        }
+    }
+    else {
+        let j_size := json_count(j_reader);
+        if j_kind == 102 { json_read_float(j_reader, j_dst, j_size); }
+        else { json_read_int(j_reader, j_dst, j_size, j_kind == 105); }
+    }
+    return r[3] == 0;
+}
+
+extend generic_ptr {
+    -- Whether it worked, the error and where it is. With an error, the value ends at zero.
+    |bool, c_strz, ulong| json_into = fn(ulong j_text, ulong j_size, c_strz j_schema, generic_ptr j_out) {
+        let j_reader := .[ulong; 8] { 0, j_size, j_text, 0, 0, 0, 0, 0 };
+        let r := &j_reader as ulong*;
+        let j_to := r as generic_ptr;
+
+        json_clear(j_to, j_schema as ulong, j_out as ulong, false);
+        json_read(j_to, j_schema as ulong, j_out as ulong);
+        if r[3] == 0 {
+            json_next(j_to);
+            if r[0] < r[1] { json_fail(j_to, "there is more text after the value"); }
+        }
+        if r[7] != 0 { dump(r[7] as byte*); }
+
+        if r[3] == 0 : return true, "", 0 as ulong;
+        json_clear(j_to, j_schema as ulong, j_out as ulong, true);
+        return false, r[3] as c_strz, r[4];
+    }
+
+    |bool, c_strz, ulong| json_into_cstr = fn(c_strz j_text, c_strz j_schema, generic_ptr j_out) {
+        let j_size := 0 as ulong;
+        if j_text as ulong != 0 {
+            while j_text[j_size] != 0 { j_size++; }
+        }
+        return generic_ptr.json_into(j_text as ulong, j_size, j_schema, j_out);
+    }
+
+    |bool, c_strz, ulong| json_into_string = fn(generic_ptr j_text, c_strz j_schema, generic_ptr j_out) {
+        let j_field := j_text as ulong*;
+        let j_size := j_field[0];
+        let j_data := j_field[1] as byte*;
+        if j_field[1] == 0 { j_size = 0 as ulong; }
+
+        -- a string that counts its final NUL in the length
+        if j_size > 0 {
+            if j_data[j_size - 1] == 0 { j_size = j_size - 1; }
+        }
+        return generic_ptr.json_into(j_field[1], j_size, j_schema, j_out);
+    }
+
+    void json_status = fn(ulong j_out, bool j_ok, c_strz j_error, ulong j_at, ulong j_ok_at, ulong j_error_at, ulong j_byte_at) {
+        let j_to_ok := .(j_out + j_ok_at) as bool*;
+        let j_to_error := .(j_out + j_error_at) as c_strz*;
+        let j_to_byte := .(j_out + j_byte_at) as ulong*;
+        j_to_ok[0] = j_ok;
+        j_to_error[0] = j_error;
+        j_to_byte[0] = j_at;
+    }
+
+    -- The value and the rest of the result go to `j_out`, and it is what they return
+    generic_ptr json_value_cstr = fn(c_strz j_text, c_strz j_schema, generic_ptr j_out, ulong j_ok_at, ulong j_error_at, ulong j_byte_at) {
+        if let j_ok, j_error, j_at := generic_ptr.json_into_cstr(j_text, j_schema, j_out); true {
+            generic_ptr.json_status(j_out as ulong, j_ok, j_error, j_at, j_ok_at, j_error_at, j_byte_at);
+        }
+        return j_out;
+    }
+
+    generic_ptr json_value_string = fn(generic_ptr j_text, c_strz j_schema, generic_ptr j_out, ulong j_ok_at, ulong j_error_at, ulong j_byte_at) {
+        if let j_ok, j_error, j_at := generic_ptr.json_into_string(j_text, j_schema, j_out); true {
+            generic_ptr.json_status(j_out as ulong, j_ok, j_error, j_at, j_ok_at, j_error_at, j_byte_at);
+        }
+        return j_out;
+    }
+
+    -- `@jsonfree(ptr)`
+    void json_free = fn(c_strz j_schema, generic_ptr j_value) {
+        let j_reader := .[ulong; 8] { 0, 0, 0, 0, 0, 0, 0, 0 };
+        let r := &j_reader as ulong*;
+        json_clear(r as generic_ptr, j_schema as ulong, j_value as ulong, true);
+    }
+}

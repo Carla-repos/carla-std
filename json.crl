@@ -1,6 +1,7 @@
 @outside {..@import("strings");
           ..@import("memory");
           ..@import("floats");
+          our ..@import("json_read");
           constexpr(runa: wide == 1) { ..@import("wide_text"); }
 }
 

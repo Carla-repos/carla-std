@@ -449,6 +449,186 @@ void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {
     out_put(out, ptr + start, i.* - start);
 }
 
+-- `%:#`: a value as Carla writes it. The compiler leaves how each type looks after the NUL of its
+-- name (`src/compiler/builtin/pretty.rs` says what the text has), only in a program with a `%:#`.
+constexpr(runa: pretty == 1) {
+    ulong pretty_number = fn(byte* shape, ulong* i) {
+        let v := 0 as ulong;
+        while shape[i.*] != 59 {
+            v = v * 10 + .(shape[i.*] as ulong) - 48;
+            i.*++;
+        }
+        i.*++;
+        return v;
+    }
+
+    void pretty_hex = fn(out_buff out, uint64 v) {
+        if v < 10 { out_byte(out, .(v + 48) as byte); }
+        else { out_byte(out, .(v + 87) as byte); }
+    }
+
+    -- Bytes >= 0x80 go as they are: the text is expected to be UTF-8.
+    void pretty_quoted = fn(out_buff out, byte* text, ulong size) {
+        out_byte(out, 34 as byte);
+
+        let i := 0 as ulong;
+        while i < size {
+            let c := text[i] as uint8;
+
+            if c == 34 || c == 92 {
+                out_byte(out, 92 as byte);
+                out_byte(out, text[i]);
+            } else if c == 10 { out_put(out, "\\n" as byte*, 2 as ulong); }
+            else if c == 13 { out_put(out, "\\r" as byte*, 2 as ulong); }
+            else if c == 9 { out_put(out, "\\t" as byte*, 2 as ulong); }
+            else if c < 32 || c == 127 {
+                out_put(out, "\\x" as byte*, 2 as ulong);
+                pretty_hex(out, .(c / 16) as uint64);
+                pretty_hex(out, .(c % 16) as uint64);
+            } else { out_byte(out, text[i]); }
+
+            i++;
+        }
+
+        out_byte(out, 34 as byte);
+    }
+
+    void pretty_pointer = fn(out_buff out, uint64 v) {
+        if v == 0 { out_put(out, "nil" as byte*, 3 as ulong); }
+        else {
+            out_put(out, "0x" as byte*, 2 as ulong);
+            let d := 1 as uint64;
+            while v / d >= 16 { d = d * 16; }
+            while d > 0 {
+                pretty_hex(out, v / d % 16);
+                d = d / 16;
+            }
+        }
+    }
+
+    void pretty_int = fn(out_buff out, byte* p, ulong size, bool signed) {
+        if signed {
+            let v := 0 as int64;
+            if size == 1 { v = .(p as int8*).* as int64; }
+            if size == 2 { v = .(p as int16*).* as int64; }
+            if size == 4 { v = .(p as int32*).* as int64; }
+            if size == 8 { v = .(p as int64*).*; }
+            out_i64(out, v);
+        } else {
+            let u := 0 as uint64;
+            if size == 1 { u = .(p as uint8*).* as uint64; }
+            if size == 2 { u = .(p as uint16*).* as uint64; }
+            if size == 4 { u = .(p as uint32*).* as uint64; }
+            if size == 8 { u = .(p as uint64*).*; }
+            out_u64(out, u);
+        }
+    }
+
+    constexpr(runa: floats == 1) {
+        void pretty_float = fn(out_buff out, byte* p, ulong size) {
+            if size == 2 { out_float(out, .(p as uint16*).* as uint64, size); }
+            if size == 4 { out_float(out, .(p as uint32*).* as uint64, size); }
+            if size == 8 { out_float(out, .(p as uint64*).*, size); }
+        }
+
+        -- `[]dyn` carries every float as a float64
+        void pretty_dyn_float = fn(out_buff out, byte* p, ulong size) {
+            let v := .(p as float64*).*;
+            if size == 2 { let half_v := v as float16; half_v::print_to(out); }
+            if size == 4 { let single_v := v as float32; single_v::print_to(out); }
+            if size == 8 { v::print_to(out); }
+        }
+    }
+
+    constexpr(runa: wide == 1) {
+        void pretty_wide = fn(out_buff out, uint64* p, ulong size, int op) {
+            let w_text := alloc(640);
+            if op == 102 { out_put(out, w_text, wide_float_text(w_text, p, size)); }
+            else { out_put(out, w_text, wide_int_text(w_text, p, size, op == 105)); }
+            dump(w_text);
+        }
+    }
+
+    -- Prints what `shape` says from `from` to `end`, or to its NUL, for the value at `base`
+    void pretty_run = fn(out_buff out, byte* shape, ulong from, ulong end, byte* base) {
+        let i := from;
+        while i < end && shape[i] != 0 {
+            let op := shape[i] as int;
+            i++;
+            let n := pretty_number(shape, &i);
+
+            if op == 116 {                                      -- t: a text
+                out_put(out, shape + i, n);
+                i = i + n;
+            } else if op == 91 {                                -- [: an array
+                let stride := pretty_number(shape, &i);
+                let at := pretty_number(shape, &i);
+                let spaces := pretty_number(shape, &i);
+                let len := pretty_number(shape, &i);
+                let k := 0 as ulong;
+                while k < n {
+                    if k > 0 {
+                        out_byte(out, 44 as byte);
+                        if spaces == 0 { out_byte(out, 32 as byte); }
+                        else {
+                            out_byte(out, 10 as byte);
+                            let s := 0 as ulong;
+                            while s < spaces { out_byte(out, 32 as byte); s++; }
+                        }
+                    }
+                    pretty_run(out, shape, i, i + len, base + at + k * stride);
+                    k++;
+                }
+                i = i + len;
+            } else if op == 98 {                                -- b: a bool
+                let b := .(base + n) as uint8*;
+                if b[0] != 0 { out_put(out, "true" as byte*, 4 as ulong); }
+                else { out_put(out, "false" as byte*, 5 as ulong); }
+            } else if op == 115 {                               -- s: a string
+                if var size, text := .(.(base + n) as string*).*; false {}
+                if text as ulong == 0 { pretty_pointer(out, 0 as uint64); }
+                else { pretty_quoted(out, text as byte*, size); }
+            } else if op == 99 {                                -- c: a c_strz
+                let z := .(.(base + n) as byte**).*;
+                if z as ulong == 0 { pretty_pointer(out, 0 as uint64); }
+                else {
+                    let z_size := 0 as ulong;
+                    while z[z_size] != 0 { z_size++; }
+                    pretty_quoted(out, z, z_size);
+                }
+            } else if op == 112 {                               -- p: a pointer
+                let address := .(.(base + n) as byte**).*;
+                pretty_pointer(out, address as uint64);
+            } else {                                            -- a number: its size and where it is
+                let place := base + pretty_number(shape, &i);
+                constexpr(runa: wide == 1) {
+                    if n > 8 { pretty_wide(out, place as uint64*, n, op); op = 0; }
+                }
+                if op == 105 { pretty_int(out, place, n, true); }
+                if op == 117 { pretty_int(out, place, n, false); }
+                constexpr(runa: floats == 1) {
+                    if op == 102 { pretty_float(out, place, n); }
+                    if op == 100 { pretty_dyn_float(out, place, n); }
+                }
+            }
+        }
+    }
+
+    void out_pretty = fn(out_buff out, c_strz type, byte* slot) {
+        let shape := type as byte*;
+        while shape[0] != 0 { shape = shape + 1; }
+
+        let base := slot;
+        if shape[1] == 42 { base = .(slot as byte**).*; }
+
+        if base as ulong == 0 { pretty_pointer(out, 0 as uint64); }
+        else {
+            let end := 0 as ulong;
+            pretty_run(out, shape, 2 as ulong, end - 1, base);
+        }
+    }
+}
+
 void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte* raw) {
     let ptr := fmt as byte*;
     let len := 0 as ulong;
@@ -461,6 +641,15 @@ void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte*
         out_until_mark(out, ptr, len, &i);
         if i >= len || ptr[i] == 0 : break;
         i++;
+
+        constexpr(runa: pretty == 1) {
+            if ptr[i] == 58 && ptr[i + 1] == 35 {
+                i += 2;
+                if arg < size { out_pretty(out, types[arg].as_cstr(), raw + arg * 8); }
+                arg++;
+                continue;
+            }
+        }
 
         let idx := arg;
 
@@ -484,7 +673,7 @@ void format_into = fn(out_buff out, c_strz fmt, ulong size, string* types, byte*
                 out_put(out, p, sz);
             }
 
-            if strcmp_z(types[idx].as_cstr(), "heap_string") == 0 {
+            else if strcmp_z(types[idx].as_cstr(), "heap_string") == 0 {
                 let ppraw := slot as heap_string**;
                 if var sz, p := ppraw[0].*; false {}
                 out_put(out, p, sz);
