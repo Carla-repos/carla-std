@@ -1,0 +1,53 @@
+-- Random numbers, quickly (xoshiro256**). The same seed gives the same numbers in every machine. They
+-- are not for passwords or keys.
+
+using random = |uint64, uint64, uint64, uint64|;
+
+uint64 random_mix = fn(uint64* seed) {              -- splitmix64
+    seed.* = seed.* + 0x9E3779B97F4A7C15;
+    let z := seed.*;
+    z = .(z ^ .(z >> 30)) * 0xBF58476D1CE4E5B9;
+    z = .(z ^ .(z >> 27)) * 0x94D049BB133111EB;
+    z ^ .(z >> 31)
+}
+
+extend random {
+    random init = fn(uint64 seed) {
+        let s := seed;
+        let a := random_mix(&s); let b := random_mix(&s); let c := random_mix(&s); let d := random_mix(&s);
+        return a, b, c, d;
+    }
+    uint64 next = fn(self) {
+        let b := self->1.*;
+        let x := b * 5;
+        let out := .(.(x << 7) | .(x >> 57)) * 9;
+        let c := self->2.* ^ self->0.*;
+        let d := self->3.* ^ b;
+        self->1.* = b ^ c;
+        self->0.* = self->0.* ^ d;
+        self->2.* = c ^ .(b << 17);
+        self->3.* = .(d << 45) | .(d >> 19);
+        out
+    }
+    -- From 0 to `limit` - 1, all with the same chance.
+    uint64 below = fn(self, uint64 limit) {
+        if limit < 2 : return 0 as uint64;
+        let zero := 0 as uint64;
+        let least := .(zero - limit) % limit;
+        let v := self.*.next();
+        while v < least { v = self.*.next(); }
+        return v % limit;
+    }
+    -- Both ends can come out.
+    int between = fn(self, int low, int high) { low + .(self.*.below(.(high - low + 1) as uint64) as int) }
+    bool coin = fn(self) { self.*.next() >> 63 == 1 }
+}
+
+void shuffle = fn<T>(random* dice, T* list, ulong n) {
+    let i := n;
+    while i > 1 {
+        let j := dice.*.below(i as uint64) as ulong;
+        i -= 1;
+        let t := list[i]; list[i] = list[j]; list[j] = t;
+    }
+}

@@ -1,0 +1,776 @@
+-- Threads, and what they need to work together, in Linux, Android, macOS, Windows and the ESP32.
+--
+--     void work = fn(int* n) { let _a := atomic! add(n, 1); }
+--     let t := thread.start(::work, &total);           -- the argument is any pointer
+--     t.join();
+--
+--   thread     start(f, arg)  start(f, arg, stack)  ok  join  detach
+--   mutex      init  lock  try_lock  unlock
+--   signal     init  wait(&m)  wait_ms(&m, ms) -> bool  one  all           (a condition variable)
+--   rwlock     init  read  done_reading  write  done_writing
+--   semaphore  init(n)  take  try_take  give
+--   countdown  init  add(n)  done  wait
+--   once       init  run(f)
+--   CHANNEL(name, T)   a type: init(room)  send -> bool  receive -> |T, bool|  try_receive  close  size  deinit
+--   workers    init(n)  run(f, arg)  wait  deinit                          (n threads that take turns)
+--   parallel(count, f, arg)     f(arg, from, to) in each core, for all of 0..count
+--   cores  thread_id  thread_yield
+--
+-- What two threads use at the same time, when one of them changes it, has to be in `atomic!` (add, sub, and,
+-- or, xor, swap, cas, load, store, fence, pause: see `threads` in the README) or behind a `mutex`.
+--
+-- A lock, a signal and the others can't be copied or moved while a thread uses them: give their address. What
+-- the thread gets by its address has to live until it ends. When `main` returns, everybody ends.
+--
+-- In Linux the threads are made without a libc. If the program also uses C libraries, call them from the
+-- main thread only. The microcontrollers with one core and no system (Uno, STM32) have no threads.
+
+-- The name of this import is the error of the chips without threads
+constexpr(runa: os ~= Linux and os ~= Windows and os ~= Darwin and os ~= "android") {
+    constexpr(runa: arch ~= xtensa_lx7) { ..@import("(nothing: this chip has no threads, only `atomic!`)"); }
+}
+
+@outside {
+    ..@import("memory");
+    ..@import("sys");
+    constexpr(runa: arch == xtensa_lx7) { ..@import("freertos"); }
+}
+
+constexpr(runa: os == Windows) {
+    extern uint CreateThread = fn(uint safety, uint stack, fn_ref work, byte* arg, uint32 flags, uint32* id);
+    extern uint32 WaitForSingleObject = fn(uint handle, uint32 ms);
+    extern int32 CloseHandle = fn(uint handle);
+    extern uint32 GetCurrentThreadId = fn();
+    extern int32 SwitchToThread = fn();
+    extern uint32 GetActiveProcessorCount = fn(uint16 group);
+    extern void AcquireSRWLockExclusive = fn(byte* m);
+    extern uint8 TryAcquireSRWLockExclusive = fn(byte* m);
+    extern void ReleaseSRWLockExclusive = fn(byte* m);
+    extern int32 SleepConditionVariableSRW = fn(byte* c, byte* m, uint32 ms, uint32 flags);
+    extern void WakeConditionVariable = fn(byte* c);
+    extern void WakeAllConditionVariable = fn(byte* c);
+}
+constexpr(runa: os == Darwin or os == "android") {
+    extern int32 pthread_create = fn(uint* id, uint options, fn_ref work, byte* arg);
+    extern int32 pthread_join = fn(uint id, uint answer);
+    extern int32 pthread_detach = fn(uint id);
+    extern int32 pthread_attr_init = fn(byte* options);
+    extern int32 pthread_attr_setstacksize = fn(byte* options, uint size);
+    extern int32 pthread_attr_destroy = fn(byte* options);
+}
+constexpr(runa: os == Darwin) {
+    extern int32 pthread_threadid_np = fn(uint id, uint64* number);
+    extern int32 sched_yield = fn();
+}
+constexpr(runa: arch == xtensa_lx7) {
+    extern int xTaskCreatePinnedToCore = fn(fn_ref work, c_strz name, uint32 stack, byte* arg, uint32 priority, uint* id, int core);
+    extern void vTaskDelete = fn(byte* task);
+    extern byte* xTaskGetCurrentTaskHandle = fn();
+}
+
+byte* room_for = fn(uint size) { return alloc(size as ulong); }
+
+-- ------------------------------------------------------------------------------------- to sleep
+-- The kernel looks at `at` and only stops the thread if it still has `was`: a `thread_wake` that comes
+-- before isn't lost. It can also wake up for nothing, so who calls looks again. False: the time ended.
+
+constexpr(runa: os ~= Windows) {
+    bool thread_sleep = fn(uint32* at, uint32 was, int64 ns) {
+        constexpr(runa: os == Linux or os == "android") {
+            let time := .[int64; 2] { ns / 1000000000, ns % 1000000000 };
+            let limit := 0 as uint;
+            if ns >= 0 { limit = &time as uint; }
+            let r := 0;
+            constexpr(runa: arch == x86_64 or larch == x86_64) { r = syscall! 0xCA(at, 128, was, limit, 0, 0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { r = syscall! 0x62(at, 128, was, limit, 0, 0); }
+            return r != -110;
+        }
+        constexpr(runa: os == Darwin) {
+            let us := 0 as int64;                               -- 0 is without a limit
+            if ns >= 0 { us = .(ns + 999) / 1000; if us == 0 { return false; } if us > 4000000000 { us = 4000000000; } }
+            let r := syscall! 0x203(1, at, was, us);            -- __ulock_wait, compare and wait
+            return r != -60;
+        }
+        constexpr(runa: arch == xtensa_lx7) {                   -- looks again in the next tick
+            if atomic! load(at) == was { vTaskDelay(1 as uint32); }
+            return true;
+        }
+    }
+    void thread_wake = fn(uint32* at, bool all) {
+        constexpr(runa: os == Linux or os == "android") {
+            let count := 1;
+            if all { count = 0x7FFFFFFF; }
+            constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xCA(at, 129, count, 0, 0, 0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x62(at, 129, count, 0, 0, 0); }
+        }
+        constexpr(runa: os == Darwin) {
+            let how := 1;
+            if all { how = 0x101; }
+            let _r := syscall! 0x204(how, at, 0);
+        }
+    }
+}
+
+int64 thread_clock = fn() {
+    constexpr(runa: os == Linux or os == "android") {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE4(1, &now); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x71(1, &now); }
+        return now[0] * 1000000000 + now[1];
+    }
+    constexpr(runa: os == Darwin) {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        let ticks := 0 as int64;
+        let _r := syscall! 0x74(&now, 0, &ticks);
+        return ticks / 3 * 125 + ticks % 3 * 125 / 3;
+    }
+    constexpr(runa: arch == xtensa_lx7) { return 0 as int64; }
+    constexpr(runa: os == Windows) { return 0 as int64; }
+}
+
+-- ------------------------------------------------------------------------------------- the cores
+
+int cores = fn() {
+    constexpr(runa: os == Windows) { return GetActiveProcessorCount(65535 as uint16) as int; }
+    constexpr(runa: os == Linux or os == "android") {           -- the ones that this program can use
+        let set := .[uint64; 16] { 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64,
+                                   0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64 };
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xCC(0, 128, &set); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x7B(0, 128, &set); }
+        let n := 0; let i := 0;
+        while i < 16 { let v := set[i]; while v != 0 { v = v & .(v - 1); n++; } i++; }
+        if n == 0 : return 1;
+        return n;
+    }
+    constexpr(runa: os == Darwin) {                             -- hw.activecpu
+        let name := .[int32; 2] { 6, 25 };
+        let n := 0 as int32; let size := 4 as uint;
+        let _r := syscall! 0xCA(&name, 2, &n, &size, 0, 0);
+        if n < 1 : return 1;
+        return n as int;
+    }
+    constexpr(runa: arch == xtensa_lx7) { return 2; }
+}
+
+uint64 thread_id = fn() {
+    constexpr(runa: os == Windows) { return GetCurrentThreadId() as uint64; }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return .(syscall! 0xBA()) as uint64; }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return .(syscall! 0xB2()) as uint64; }
+    }
+    constexpr(runa: os == Darwin) { let n := 0 as uint64; let _r := pthread_threadid_np(0 as uint, &n); return n; }
+    constexpr(runa: arch == xtensa_lx7) { return xTaskGetCurrentTaskHandle() as uint as uint64; }
+}
+
+-- Lets another one use this core
+void thread_yield = fn() {
+    constexpr(runa: os == Windows) { let _r := SwitchToThread(); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0x18(); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x7C(); }
+    }
+    constexpr(runa: os == Darwin) { let _r := sched_yield(); }
+    constexpr(runa: arch == xtensa_lx7) { vTaskDelay(1 as uint32); }
+}
+
+-- ------------------------------------------------------------------------------------- the lock
+-- Linux, Android and macOS: 0 is free, 1 locked, 2 locked with somebody that sleeps. With nobody else around
+-- it never goes to the kernel. Windows: its SRWLOCK.
+
+using mutex = |uint|;
+constexpr(runa: os == Windows) {
+    extend mutex {
+        mutex init = fn() { return 0 as uint,; }
+        void lock     = fn(self) { AcquireSRWLockExclusive(self as byte*); }
+        bool try_lock = fn(self) { TryAcquireSRWLockExclusive(self as byte*) != 0 }
+        void unlock   = fn(self) { ReleaseSRWLockExclusive(self as byte*); }
+    }
+}
+constexpr(runa: os ~= Windows) {
+    extend mutex {
+        mutex init = fn() { return 0 as uint,; }
+        void lock = fn(self) {
+            let at := self as uint32*;
+            if atomic! cas(at, 0, 1, .acquire) == 0 { return; }
+            let tries := 0;                                     -- it's often free in a moment
+            while tries < 100 {
+                if atomic! load(at, .monotonic) == 0 { if atomic! cas(at, 0, 1, .acquire) == 0 { return; } }
+                atomic! pause();
+                tries++;
+            }
+            while atomic! swap(at, 2, .acquire) != 0 { let _r := thread_sleep(at, 2 as uint32, -1 as int64); }
+        }
+        bool try_lock = fn(self) { atomic! cas(self as uint32*, 0, 1, .acquire) == 0 }
+        void unlock = fn(self) {
+            let at := self as uint32*;
+            if atomic! swap(at, 0, .release) == 2 { thread_wake(at, false); }
+        }
+    }
+}
+
+-- ----------------------------------------------------------------------------------- the signal
+-- `wait` lets the lock go, sleeps, and comes back with it. It can wake up for nothing:
+--
+--     m.lock(); while !ready { s.wait(&m); } ... m.unlock();
+
+using signal = |uint, uint|;        -- how many times it was given (Windows: its own), and how many sleep
+constexpr(runa: os == Windows) {
+    extend signal {
+        signal init = fn() { return 0 as uint, 0 as uint; }
+        void wait = fn(self, mutex* m) { let _r := SleepConditionVariableSRW(self as byte*, m as byte*, 0xFFFFFFFF as uint32, 0 as uint32); }
+        bool wait_ms = fn(self, mutex* m, int ms) { SleepConditionVariableSRW(self as byte*, m as byte*, ms as uint32, 0 as uint32) != 0 }
+        void one = fn(self) { WakeConditionVariable(self as byte*); }
+        void all = fn(self) { WakeAllConditionVariable(self as byte*); }
+    }
+}
+constexpr(runa: os ~= Windows) {
+    extend signal {
+        signal init = fn() { return 0 as uint, 0 as uint; }
+        void wait = fn(self, mutex* m) {
+            let at := self as uint32*;
+            let sleepers := self->1;
+            let _s := atomic! add(sleepers, 1);                 -- before `was`: who gives it now sees one of the two
+            let was := atomic! load(at);
+            m.*.unlock();
+            let _r := thread_sleep(at, was, -1 as int64);
+            let _d := atomic! sub(sleepers, 1, .monotonic);
+            m.*.lock();
+        }
+        -- False: the time ended (the ESP32 has a tick of 10 ms)
+        bool wait_ms = fn(self, mutex* m, int ms) {
+            let at := self as uint32*;
+            let sleepers := self->1;
+            let _s := atomic! add(sleepers, 1);                 -- before `was`: who gives it now sees one of the two
+            let was := atomic! load(at);
+            m.*.unlock();
+            let ok := true;
+            constexpr(runa: arch == xtensa_lx7) {
+                let left := ms / 10 + 1;
+                while left > 0 && atomic! load(at) == was { vTaskDelay(1 as uint32); left -= 1; }
+                ok = atomic! load(at) != was;
+            }
+            constexpr(runa: arch ~= xtensa_lx7) { ok = thread_sleep(at, was, .(ms as int64) * 1000000); }
+            let _d := atomic! sub(sleepers, 1, .monotonic);
+            m.*.lock();
+            return ok;
+        }
+        void one = fn(self) { let at := self as uint32*; let _r := atomic! add(at, 1); if atomic! load(self->1) != 0 { thread_wake(at, false); } }
+        void all = fn(self) { let at := self as uint32*; let _r := atomic! add(at, 1); if atomic! load(self->1) != 0 { thread_wake(at, true); } }
+    }
+}
+
+-- ----------------------------------------------------------------------------------- the others
+
+-- These three are one number that all change with `atomic!`: they only go to the kernel to sleep, and to wake up
+-- who does. After the number changed they don't touch it again, so who was waiting can throw it away. Windows
+-- (and the ESP32, that has no `atomic!` of 64 bits) have them with a lock and a signal.
+
+-- Many can read together, or one write. Who waits to write goes before the readers that come later.
+constexpr(runa: os == Windows) {
+    using rwlock = |mutex, signal, int, int, bool|;     -- readers now, writers that wait, one is writing
+    extend rwlock {
+        rwlock init = fn() { return mutex.init(), signal.init(), 0, 0, false; }
+        void read = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            while self->4.* || self->3.* > 0 { s.*.wait(m); }
+            self->2.* += 1;
+            m.*.unlock();
+        }
+        void done_reading = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            self->2.* -= 1;
+            if self->2.* == 0 { s.*.all(); }
+            m.*.unlock();
+        }
+        void write = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            self->3.* += 1;
+            while self->4.* || self->2.* > 0 { s.*.wait(m); }
+            self->3.* -= 1;
+            self->4.* = true;
+            m.*.unlock();
+        }
+        void done_writing = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            self->4.* = false;
+            s.*.all();
+            m.*.unlock();
+        }
+    }
+}
+constexpr(runa: os ~= Windows) {
+    using rwlock = |uint32|;            -- how many read now, and the three below
+    const RW_WRITES := 0x80000000;      -- one is writing
+    const RW_WANTS  := 0x40000000;      -- one waits to write: no more readers
+    const RW_SLEEPS := 0x20000000;      -- somebody sleeps
+    const RW_READS  := 0x1FFFFFFF;
+    extend rwlock {
+        rwlock init = fn() { return 0 as uint32,; }
+        void read = fn(self) {
+            let at := self as uint32*; let tries := 0;
+            while true {
+                let now := atomic! load(at, .monotonic);
+                if now < RW_WANTS {
+                    if atomic! cas(at, now, now + 1, .acquire) == now { return; }
+                    atomic! pause();
+                } else {
+                    tries++;
+                    if tries < 100 { atomic! pause(); }
+                    else {
+                        let then := now | RW_SLEEPS;
+                        let there := now;
+                        if then != now { there = atomic! cas(at, now, then, .monotonic); }
+                        if there == now { let _r := thread_sleep(at, then, -1 as int64); }
+                    }
+                }
+            }
+        }
+        void done_reading = fn(self) {
+            let at := self as uint32*; let now := atomic! load(at, .monotonic);
+            while true {
+                let then := now - 1; let last := .(now & RW_READS) == 1;
+                if last { then = then & 0xDFFFFFFF; }
+                let was := atomic! cas(at, now, then, .release);
+                if was == now { if last && .(now & RW_SLEEPS) != 0 { thread_wake(at, true); } return; }
+                now = was;
+                atomic! pause();
+            }
+        }
+        void write = fn(self) {
+            let at := self as uint32*; let tries := 0;
+            while true {
+                let now := atomic! load(at, .monotonic);
+                if .(now & 0x9FFFFFFF) == 0 {
+                    if atomic! cas(at, now, .(now & RW_SLEEPS) | RW_WRITES, .acquire) == now { return; }
+                } else {
+                    tries++;
+                    let then := now | RW_WANTS;
+                    if tries >= 100 { then = then | RW_SLEEPS; }
+                    let there := now;
+                    if then != now { there = atomic! cas(at, now, then, .monotonic); }
+                    if tries < 100 { atomic! pause(); }
+                    else { if there == now { let _r := thread_sleep(at, then, -1 as int64); } }
+                }
+            }
+        }
+        void done_writing = fn(self) {
+            let at := self as uint32*;
+            let was := atomic! and(at, RW_WANTS, .release);
+            if .(was & RW_SLEEPS) != 0 { thread_wake(at, true); }
+        }
+    }
+}
+
+constexpr(runa: os == Windows or arch == xtensa_lx7) {
+    using semaphore = |mutex, signal, int|;
+    extend semaphore {
+        semaphore init = fn(int n) { return mutex.init(), signal.init(), n; }
+        void take = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            while self->2.* <= 0 { s.*.wait(m); }
+            self->2.* -= 1;
+            m.*.unlock();
+        }
+        bool try_take = fn(self) {
+            let m := self->0;
+            m.*.lock();
+            let ok := self->2.* > 0;
+            if ok { self->2.* -= 1; }
+            m.*.unlock();
+            return ok;
+        }
+        void give = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            self->2.* += 1;
+            s.*.one();
+            m.*.unlock();
+        }
+    }
+}
+constexpr(runa: os ~= Windows and arch ~= xtensa_lx7) {
+    using semaphore = |uint64|;         -- how many can go in, and in the high half how many wait
+    extend semaphore {
+        semaphore init = fn(int n) { if n < 0 { return 0 as uint64,; } return n as uint64,; }
+        bool try_take = fn(self) {
+            let at := self as uint64*; let now := atomic! load(at, .monotonic);
+            while .(now & 0xFFFFFFFF) != 0 {
+                let was := atomic! cas(at, now, now - 1, .acquire);
+                if was == now { return true; }
+                now = was;
+            }
+            return false;
+        }
+        void take = fn(self) {
+            let tries := 0;
+            while tries < 100 { if self.*.try_take() { return; } atomic! pause(); tries++; }
+            let at := self as uint64*; let one := 0x100000000 as uint64;
+            let now := atomic! add(at, one, .monotonic) + one;
+            while true {
+                if .(now & 0xFFFFFFFF) == 0 { let _r := thread_sleep(self as uint32*, 0 as uint32, -1 as int64); now = atomic! load(at, .monotonic); }
+                else {
+                    let was := atomic! cas(at, now, now - 1 - one, .acquire);
+                    if was == now { return; }
+                    now = was;
+                }
+            }
+        }
+        void give = fn(self) {
+            let at := self as uint64*;
+            if atomic! add(at, 1, .release) > 0xFFFFFFFF { thread_wake(self as uint32*, false); }
+        }
+    }
+}
+
+-- `wait` goes on when there were as many `done` as `add`
+constexpr(runa: os == Windows or arch == xtensa_lx7) {
+    using countdown = |mutex, signal, int|;
+    extend countdown {
+        countdown init = fn() { return mutex.init(), signal.init(), 0; }
+        void add = fn(self, int n) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            self->2.* += n;
+            if self->2.* <= 0 { s.*.all(); }
+            m.*.unlock();
+        }
+        void done = fn(self) { self.*.add(-1); }
+        void wait = fn(self) {
+            let m := self->0; let s := self->1;
+            m.*.lock();
+            while self->2.* > 0 { s.*.wait(m); }
+            m.*.unlock();
+        }
+    }
+}
+constexpr(runa: os ~= Windows and arch ~= xtensa_lx7) {
+    using countdown = |int64|;          -- how many wait, and in the high half how many are left
+    extend countdown {
+        countdown init = fn() { return 0 as int64,; }
+        void add = fn(self, int n) {
+            let was := atomic! add(self as int64*, .(n as int64) * 0x100000000, .acq_rel);
+            if .(was >> 32) + n <= 0 && .(was & 0xFFFFFFFF) != 0 { thread_wake(self as uint32* + 1, true); }
+        }
+        void done = fn(self) { self.*.add(-1); }
+        void wait = fn(self) {
+            let left := self as int32* + 1; let now := atomic! load(left, .acquire); let tries := 0;
+            while now > 0 && tries < 100 { atomic! pause(); now = atomic! load(left, .acquire); tries++; }
+            if now <= 0 { return; }
+            let was := atomic! add(self as int64*, 1, .acquire);
+            now = .(was >> 32) as int32;
+            while now > 0 { let _r := thread_sleep(left as uint32*, now as uint32, -1 as int64); now = atomic! load(left, .acquire); }
+            let _d := atomic! sub(self as int64*, 1, .monotonic);
+        }
+    }
+}
+
+-- `run` calls it the first time only, and nobody goes on before it ends
+using once = |mutex, uint32|;
+extend once {
+    once init = fn() { return mutex.init(), 0 as uint32; }
+    void run = fn(self, fn_ref f) {
+        let ready := self->1;
+        if atomic! load(ready, .acquire) == 1 { return; }
+        let m := self->0;
+        m.*.lock();
+        if atomic! load(ready, .monotonic) == 0 { fn f(); atomic! store(ready, 1, .release); }
+        m.*.unlock();
+    }
+}
+
+-- ----------------------------------------------------------------------------------- the thread
+
+-- What the two sides share. The state: 0, 1 (nobody is going to join it) or 2 (it ended).
+-- In Linux it's at the top of the stack, and the kernel puts 0 in the id when the thread is gone.
+using thread_card = |uint32, uint32, fn_ref, uint, uint, uint|;      -- id, state, function, argument, memory or handle, size
+using thread = |thread_card*|;
+
+const THREAD_STACK := 1048576;
+
+void thread_forget = fn(thread_card* card) {
+    constexpr(runa: os == Linux) {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xB(card->4.*, card->5.*); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0xD7(card->4.*, card->5.*); }
+    }
+    constexpr(runa: os ~= Linux) { dump(card as byte*); }
+}
+
+-- The first function of each thread
+uint thread_main = fn(byte* place) {
+    let card := place as thread_card*;
+    let work := card->2.*;
+    fn work(card->3.*);
+
+    let alone := atomic! swap(card->1, 2) == 1;
+    constexpr(runa: os == Linux) {
+        if alone {                              -- it gives back the stack where it is
+            constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xDA(0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x60(0); }
+            thread! end(card->4.*, card->5.*);
+        }
+    }
+    constexpr(runa: os ~= Linux) { if alone { thread_forget(card); } }
+    constexpr(runa: arch == xtensa_lx7) { vTaskDelete(0 as byte*); }
+    return 0 as uint;
+}
+
+extend thread {
+    -- `f` gets `arg`: a pointer, or anything that fits in one. The stack has 1 MB (8 KB in the ESP32), and only
+    -- what it uses of it takes memory.
+    thread start = fn(fn_ref f, generic_ptr arg, uint stack) {
+        constexpr(runa: os == Linux) {
+            let size := .(stack + 4096 + 4095) / 4096 * 4096 + 4096;            -- a page to stop who goes too far
+            let at := 0;
+            constexpr(runa: arch == x86_64 or larch == x86_64) { at = syscall! 0x9(0, size, 3, 0x20022, -1, 0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { at = syscall! 0xDE(0, size, 3, 0x20022, -1, 0); }
+            if at < 0 && at > -4096 : return 0 as thread_card*,;
+            constexpr(runa: arch == x86_64 or larch == x86_64) { let _p := syscall! 0xA(at, 4096, 0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _p := syscall! 0xE2(at, 4096, 0); }
+
+            let card := .(at as uint + size - 64) as thread_card*;
+            card->2.* = f; card->3.* = arg as uint; card->4.* = at as uint; card->5.* = size;
+            -- the memory, the files and the signals are the same; the id is written now, and erased at the end
+            let id := thread! start(::thread_main, card, card, 0x350F00, card);
+            if id < 0 { thread_forget(card); return 0 as thread_card*,; }
+            return card,;
+        }
+        constexpr(runa: os ~= Linux) {
+            let card := room_for(64 as uint) as thread_card*;
+            card->1.* = 0 as uint32; card->2.* = f; card->3.* = arg as uint; card->4.* = 0 as uint;
+            let ok := false;
+            constexpr(runa: os == Windows) {
+                let id := 0 as uint32;
+                -- 0x10000: `stack` is how much it can have, not how much it gets now
+                card->4.* = CreateThread(0 as uint, stack, ::thread_main, card as byte*, 0x10000 as uint32, &id);
+                ok = card->4.* != 0;
+            }
+            constexpr(runa: os == Darwin or os == "android") {
+                let options := room_for(256 as uint);
+                let _a := pthread_attr_init(options);
+                let _b := pthread_attr_setstacksize(options, .(stack + 16383) / 16384 * 16384);
+                -- the thread can end before this returns, but the card waits for `join` or `detach`
+                ok = pthread_create(card->4, options as uint, ::thread_main, card as byte*) == 0;
+                let _c := pthread_attr_destroy(options);
+                dump(options);
+            }
+            constexpr(runa: arch == xtensa_lx7) {
+                let id := 0 as uint;
+                let tries := 0;
+                while !ok && tries < 5 {        -- the stacks of who ended only come back when the core has nothing to do
+                    if tries > 0 { vTaskDelay(2 as uint32); }
+                    ok = xTaskCreatePinnedToCore(::thread_main, "carla", stack as uint32, card as byte*, 5 as uint32, &id, 0x7FFFFFFF) == 1;
+                    tries++;
+                }
+            }
+            if !ok { dump(card as byte*); return 0 as thread_card*,; }
+            return card,;
+        }
+    }
+    thread start = fn(fn_ref f, generic_ptr arg) {
+        constexpr(runa: arch == xtensa_lx7) { return thread.start(f, arg, 8192 as uint); }
+        constexpr(runa: arch ~= xtensa_lx7) { return thread.start(f, arg, THREAD_STACK as uint); }
+    }
+
+    -- False if the system gave no thread
+    bool ok = fn(self) { self->0.* as uint != 0 }
+
+    -- Waits for its end. After `join` or `detach` the thread isn't of this object: a second one does nothing.
+    void join = fn(self) {
+        let card := self->0.*;
+        if card as uint == 0 { return; }
+        self->0.* = 0 as thread_card*;
+        constexpr(runa: os == Linux) {
+            -- who wakes up is the kernel, and it does it for all the processes: not the 128 of `thread_sleep`
+            let id := atomic! load(card->0);
+            while id != 0 {
+                constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xCA(card, 0, id, 0, 0, 0); }
+                constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x62(card, 0, id, 0, 0, 0); }
+                id = atomic! load(card->0);
+            }
+        }
+        constexpr(runa: os == Windows) { let _w := WaitForSingleObject(card->4.*, 0xFFFFFFFF as uint32); let _c := CloseHandle(card->4.*); }
+        constexpr(runa: os == Darwin or os == "android") { let _r := pthread_join(card->4.*, 0 as uint); }
+        constexpr(runa: arch == xtensa_lx7) { while atomic! load(card->1) != 2 { vTaskDelay(1 as uint32); } }
+        thread_forget(card);
+    }
+
+    -- Nobody is going to wait for it: it cleans up by itself
+    void detach = fn(self) {
+        let card := self->0.*;
+        if card as uint == 0 { return; }
+        constexpr(runa: os == Windows) { let _c := CloseHandle(card->4.*); }
+        constexpr(runa: os == Darwin or os == "android") { let _r := pthread_detach(card->4.*); }
+        if atomic! cas(card->1, 0, 1) == 0 { self->0.* = 0 as thread_card*; return; }
+        -- it had already ended
+        constexpr(runa: os == Linux) { self.*.join(); }
+        constexpr(runa: os ~= Linux) { self->0.* = 0 as thread_card*; thread_forget(card); }
+    }
+}
+
+-- ---------------------------------------------------------------------------------- the channel
+-- A line of `room` items: who sends waits while it's full, and who receives while it's empty.
+--
+--     CHANNEL(numbers, int)                                    -- outside of the functions
+--     let c := numbers.init(16);
+--     c.send(3);  if let n, ok := c.receive(); ok { ... }      -- not ok: closed, and nothing is left
+--     c.close();  c.deinit();
+
+our @define CHANNEL(NAME, T) {
+    using NAME = |mutex, signal, signal, T*, uint, uint, uint, bool|;    -- lock, not empty, not full, items, room, first, how many, closed
+    extend NAME {
+        NAME init = fn(uint room) {
+            let n := room;
+            if n < 1 { n = 1 as uint; }
+            return mutex.init(), signal.init(), signal.init(), .(room_for(n * .(@sizeof(T) as uint))) as T*, n, 0 as uint, 0 as uint, false;
+        }
+        void deinit = fn(self) { dump(self->3.* as byte*); self->4.* = 0 as uint; }
+
+        -- False if it's closed
+        bool send = fn(self, T item) {
+            let m := self->0; let more := self->1; let space := self->2;
+            m.*.lock();
+            while self->6.* == self->4.* && !self->7.* { space.*.wait(m); }
+            if self->7.* { m.*.unlock(); return false; }
+            let at := self->3.* + .(self->5.* + self->6.*) % self->4.*;
+            at.* = item;
+            self->6.* += 1;
+            more.*.one();
+            m.*.unlock();
+            return true;
+        }
+        |T, bool| take = fn(self, bool waits) {
+            let m := self->0; let more := self->1; let space := self->2;
+            m.*.lock();
+            while waits && self->6.* == 0 && !self->7.* { more.*.wait(m); }
+            let at := self->3.* + self->5.*;
+            let item := at.*;
+            let ok := self->6.* > 0;
+            if ok {
+                self->5.* = .(self->5.* + 1) % self->4.*;
+                self->6.* -= 1;
+                space.*.one();
+            }
+            m.*.unlock();
+            return item, ok;
+        }
+        |T, bool| receive     = fn(self) { self.*.take(true) }
+        |T, bool| try_receive = fn(self) { self.*.take(false) }
+        uint size = fn(self) { let m := self->0; m.*.lock(); let n := self->6.*; m.*.unlock(); n }
+        void close = fn(self) {
+            let m := self->0; let more := self->1; let space := self->2;
+            m.*.lock();
+            self->7.* = true;
+            more.*.all();
+            space.*.all();
+            m.*.unlock();
+        }
+    }
+}
+
+-- ---------------------------------------------------------------------------------- the workers
+
+using thread_job = |fn_ref, uint|;
+CHANNEL(thread_jobs, thread_job)
+
+using workers_card = |thread_jobs, countdown, int, thread*|;        -- the jobs, the ones not done, how many threads, and which
+using workers = |workers_card*|;
+
+void workers_main = fn(workers_card* all) {
+    let jobs := all->0; let left := all->1;
+    let going := true;
+    while going {
+        if let job, ok := jobs.*.receive(); ok {
+            let j := &job;
+            let f := j->0.*;
+            fn f(j->1.*);
+            left.*.done();
+        } else { going = false; }
+    }
+}
+
+extend workers {
+    -- 0: one for each core
+    workers init = fn(int count) {
+        let n := count;
+        if n < 1 { n = cores(); }
+        let all := room_for(4096 as uint) as workers_card*;
+        all->0.* = thread_jobs.init(256 as uint);
+        all->1.* = countdown.init();
+        all->3.* = room_for(.(n as uint) * .(@sizeof(thread) as uint)) as thread*;
+        let i := 0;
+        while i < n {
+            let t := thread.start(::workers_main, all);
+            if !t.ok() { break; }
+            let at := all->3.* + i;
+            at.* = t;
+            i++;
+        }
+        all->2.* = i;
+        return all,;
+    }
+    int count = fn(self) { let all := self->0.*; all->2.* }
+    -- Waits if there are 256 that nobody took. A job can't wait for another one: all could be waiting.
+    void run = fn(self, fn_ref f, generic_ptr arg) {
+        let all := self->0.*; let jobs := all->0; let left := all->1;
+        let job := .[uint; 2] { f as uint, arg as uint };
+        let as_job := &job as thread_job*;
+        left.*.add(1);
+        let _r := jobs.*.send(as_job.*);
+    }
+    -- Until everything that was given is done
+    void wait = fn(self) { let all := self->0.*; let left := all->1; left.*.wait(); }
+    void deinit = fn(self) {
+        let all := self->0.*; let jobs := all->0;
+        jobs.*.close();                         -- what is in the line is still done
+        let i := 0;
+        while i < all->2.* { let t := all->3.* + i; t.*.join(); i++; }
+        jobs.*.deinit();
+        dump(all->3.* as byte*);
+        dump(all as byte*);
+    }
+}
+
+-- -------------------------------------------------------------------------------- all the cores
+
+using parallel_card = |fn_ref, uint, int, int, int|;               -- function, argument, how many, at a time, the next
+void parallel_main = fn(parallel_card* all) {
+    let f := all->0.*; let arg := all->1.*; let count := all->2.*; let step := all->3.*;
+    let next := all->4;
+    while true {
+        let from := atomic! add(next, step, .monotonic);
+        if from >= count { return; }
+        let to := from + step;
+        if to > count { to = count; }
+        fn f(arg, from, to);
+    }
+}
+
+-- Calls `f(arg, from, to)` with pieces of 0..count until there's nothing left, in all the cores (this thread
+-- also works). The faster ones take more pieces.
+--
+--     void part = fn(data* d, int from, int to) { ... }
+--     parallel(n, ::part, &d);
+void parallel = fn(int count, fn_ref f, generic_ptr arg) {
+    if count <= 0 { return; }
+    let n := cores();
+    if n > 64 { n = 64; }
+    if n > count { n = count; }
+    let step := count / .(n * 8);
+    if step < 1 { step = 1; }
+    let place := .[uint; 6] { 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint };
+    let all := &place as parallel_card*;
+    all->0.* = f; all->1.* = arg as uint; all->2.* = count; all->3.* = step; all->4.* = 0;
+
+    let own := room_for(1024 as uint) as thread*;
+    let i := 0;
+    while i < n - 1 { let at := own + i; at.* = thread.start(::parallel_main, all); i++; }
+    parallel_main(all);
+    i = 0;
+    while i < n - 1 { let at := own + i; at.*.join(); i++; }
+    dump(own as byte*);
+}

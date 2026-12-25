@@ -1,0 +1,186 @@
+-- What a program or a driver can ask of a board, without knowing which HAL is under it. Nothing of a chip
+-- is here: `hal` fits in it, and so does any other, even two at the same time for the same chip.
+--
+-- A driver says what it needs, and works with everything that has those methods:
+--
+--     ..@import("embedded");
+--     void blink = fn<P: Output, C: Clock>(P* led, C* clock) { led.*.high(); wait_ms(clock, 500 as uint32); led.*.low(); }
+--
+-- A HAL of yours is a type with the methods. It inherits nothing and is registered nowhere:
+--
+--     using my_led = |int|;
+--     extend my_led { void high = fn(self) { ... } void low = fn(self) { ... } }
+--
+-- Two HALs with the same names: `const a := @import("./one.crl"); const b := @import("./two.crl");`.
+-- It's all decided when compiling: a method is called directly, without a table. A type without one of them
+-- doesn't compile, and the error says which is missing.
+--
+--   Output    high()  low()                              Input    read() -> bool
+--   Pin       both                                       Wire     both, where `high` only lets go
+--   Pwm       pwm(uint8)                                 Analog   analog() -> int
+--   Clock     micros() -> uint32  delay_us(int)          Serial   put(uint8)  ready() -> bool  get() -> uint8
+--   SpiBus    begin()  end()  write(byte*, int)  exchange(byte*, int)
+--   I2cBus    write(uint8, byte*, int) -> bool  read(uint8, byte*, int) -> bool     (7 bits of address)
+--
+-- Made only with them:
+--
+--   say  say_line  hear_line                             text in any Serial
+--   wait_ms                                              with any Clock
+--   i2c_found  i2c_set  i2c_get                          the devices of any I2cBus, and their registers
+--   wire_write  wire_read                                an I2C with any two Wires and a Clock
+--   pin_swap                                             a byte of SPI (mode 0) with any three pins
+--   debounce  init()  update(down, micros) -> bool       true once for each time that it goes down
+--   every     init(us)  due(micros) -> bool
+
+@outside { ..@import("strings"); }
+
+concept Output = T where (void) T.high() && (void) T.low();
+concept Input  = T where (bool) T.read();
+concept Pin    = T where (void) T.high() && (void) T.low() && (bool) T.read();
+concept Wire   = T where (void) T.high() && (void) T.low() && (bool) T.read();
+concept Pwm    = T where (void) T.pwm(uint8);
+concept Analog = T where (int) T.analog();
+concept Clock  = T where (uint32) T.micros() && (void) T.delay_us(int);
+concept Serial = T where (void) T.put(uint8) && (bool) T.ready() && (uint8) T.get();
+concept SpiBus = T where (void) T.begin() && (void) T.end() && (void) T.write(byte*, int) && (void) T.exchange(byte*, int);
+concept I2cBus = T where (bool) T.write(uint8, byte*, int) && (bool) T.read(uint8, byte*, int);
+
+-- ------------------------------------------------------------------------------------------- time
+
+void wait_ms = fn<C: Clock>(C* clock, uint32 ms) { let left := ms; while left > 0 { clock.*.delay_us(1000); left -= 1; } }
+
+using debounce = |bool, uint32|;                -- if it's down, and since when
+extend debounce {
+    debounce init = fn() { return false, 0 as uint32; }
+    -- What changes again before 20 ms is a bounce
+    bool update = fn(self, bool down, uint32 now) {
+        if down == self->0.* || now - self->1.* < 20000 : return false;
+        self->0.* = down;
+        self->1.* = now;
+        return down;
+    }
+}
+
+using every = |uint32, uint32|;                 -- how many us, and the last time
+extend every {
+    every init = fn(uint32 us) { return us, 0 as uint32; }
+    bool due = fn(self, uint32 now) {
+        if now - self->1.* < self->0.* : return false;
+        self->1.* += self->0.*;                 -- a late one doesn't move the next ones
+        return true;
+    }
+}
+
+-- ------------------------------------------------------------------------------------------- text
+
+void say_number = fn<S: Serial>(S* out, uint32 v) {
+    let unit := 1 as uint32;
+    while v / unit > 9 { unit = unit * 10; }
+    while unit > 0 { out.*.put(.(v / unit % 10) as uint8 + 48); unit = unit / 10; }
+}
+void say = fn<S: Serial>(S* out, c_strz s) { let i := 0; while s[i] != 0 { out.*.put(s[i] as uint8); i++; } }
+void say = fn<S: Serial>(S* out, string s) {
+    let o := &s; let from := o->1.*; let i := 0 as ulong;
+    while i < o->0.* { out.*.put(from[i] as uint8); i++; }
+}
+void say = fn<S: Serial>(S* out, bool v) { if v { say(out, "true"); } else { say(out, "false"); } }
+@for t in (uint8, uint16, uint32, uint) { void say = fn<S: Serial>(S* out, $t v) { say_number(out, v as uint32); } }
+@for t in (int8, int16, int32, int) {
+    void say = fn<S: Serial>(S* out, $t v) {
+        if v < 0 { out.*.put(45 as uint8); say_number(out, 0 as uint32 - .(v as int32) as uint32); }
+        else { say_number(out, v as uint32); }
+    }
+}
+@for t in (c_strz, string, bool, uint8, uint16, uint32, uint, int8, int16, int32, int) {
+    void say_line = fn<S: Serial>(S* out, $t v) { say(out, v); out.*.put(13 as uint8); out.*.put(10 as uint8); }
+}
+-- Up to the end of the line (that isn't stored) or `room` bytes: how many
+int hear_line = fn<S: Serial>(S* from, byte* to, int room) {
+    let n := 0;
+    while n < room {
+        let c := from.*.get();
+        if c == 10 : return n;
+        if c != 13 { to[n] = c as byte; n++; }
+    }
+    return n;
+}
+
+-- -------------------------------------------------------------------------------------- I2C devices
+
+bool i2c_found = fn<B: I2cBus>(B* bus, uint8 address) { let none := .[byte; 1] { 0 as byte }; return bus.*.write(address, &none as byte*, 0); }
+bool i2c_set = fn<B: I2cBus>(B* bus, uint8 address, uint8 register, uint8 v) {
+    let both := .[byte; 2] { register as byte, v as byte };
+    return bus.*.write(address, &both as byte*, 2);
+}
+|uint8, bool| i2c_get = fn<B: I2cBus>(B* bus, uint8 address, uint8 register) {
+    let v := .[byte; 1] { register as byte };
+    let ok := bus.*.write(address, &v as byte*, 1) && bus.*.read(address, &v as byte*, 1);
+    return v[0] as uint8, ok;
+}
+
+-- --------------------------------------------------------------------------- buses made with the pins
+-- `half` is half of the time of a bit, in us: 5 is 100 kHz.
+
+-- The clock goes up, when the other side lets it (up to 1 ms)
+void wire_up = fn<K: Wire, C: Clock>(K* scl, C* clock, int half) {
+    scl.*.high();
+    let tries := 0;
+    while !scl.*.read() && tries < 1000 { clock.*.delay_us(1); tries++; }
+    clock.*.delay_us(half);
+}
+void wire_start = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half) {
+    sda.*.high(); clock.*.delay_us(half); wire_up(scl, clock, half);
+    sda.*.low(); clock.*.delay_us(half); scl.*.low(); clock.*.delay_us(half);
+}
+void wire_stop = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half) {
+    sda.*.low(); clock.*.delay_us(half); wire_up(scl, clock, half); sda.*.high(); clock.*.delay_us(half);
+}
+bool wire_bit = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half, bool on) {
+    if on { sda.*.high(); } else { sda.*.low(); }
+    clock.*.delay_us(half); wire_up(scl, clock, half);
+    let there := sda.*.read();
+    scl.*.low();
+    return there;
+}
+-- True if somebody answered
+bool wire_out = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half, uint8 v) {
+    let mask := 128 as uint8;
+    while mask != 0 { let _b := wire_bit(sda, scl, clock, half, .(v & mask) != 0); mask = mask >> 1; }
+    return !wire_bit(sda, scl, clock, half, true);
+}
+bool wire_write = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half, uint8 address, byte* data, int count) {
+    wire_start(sda, scl, clock, half);
+    let ok := wire_out(sda, scl, clock, half, address << 1);
+    let i := 0;
+    while ok && i < count { ok = wire_out(sda, scl, clock, half, data[i] as uint8); i++; }
+    wire_stop(sda, scl, clock, half);
+    return ok;
+}
+bool wire_read = fn<D: Wire, K: Wire, C: Clock>(D* sda, K* scl, C* clock, int half, uint8 address, byte* data, int count) {
+    wire_start(sda, scl, clock, half);
+    let ok := wire_out(sda, scl, clock, half, address << 1 | 1);
+    let i := 0;
+    while ok && i < count {
+        let v := 0 as uint8; let k := 0;
+        while k < 8 { v = v << 1; if wire_bit(sda, scl, clock, half, true) { v = v | 1; } k++; }
+        data[i] = v as byte;
+        i++;
+        let _a := wire_bit(sda, scl, clock, half, i >= count);      -- the last one isn't answered
+    }
+    wire_stop(sda, scl, clock, half);
+    return ok;
+}
+
+-- Sends `v`, the highest bit first, and gives what came. As fast as the pins.
+uint8 pin_swap = fn<K: Output, O: Output, I: Input>(K* sck, O* mosi, I* miso, uint8 v) {
+    let out := v; let i := 0;
+    while i < 8 {
+        if .(out & 128) != 0 { mosi.*.high(); } else { mosi.*.low(); }
+        out = out << 1;
+        sck.*.high();
+        if miso.*.read() { out = out | 1; }
+        sck.*.low();
+        i++;
+    }
+    return out;
+}

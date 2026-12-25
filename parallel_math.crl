@@ -1,0 +1,30 @@
+-- The matrices of `math` in all the cores.
+--
+--   par_mul(a, b)      the same numbers as `a.mul(b)`: each line of the answer is of one thread
+
+@outside {
+    ..@import("math");
+    ..@import("threads");
+}
+
+-- the items of the two and of the answer, and lines, middle and columns
+void par_mul_part = fn(float64** job, int from, int to) {
+    let words := job as ulong*; let m := words[4]; let w := words[5]; let i := from as ulong;
+    while i < to as ulong {
+        let line := job.* + i * m; let out := job[2] + i * w; let k := 0 as ulong;
+        while k < m {
+            let v := line[k]; let other := job[1] + k * w; let j := 0 as ulong;
+            while j < w { out[j] = out[j] + v * other[j]; j++; }
+            k++;
+        }
+        i++;
+    }
+}
+matrix par_mul = fn(matrix a, matrix b) {
+    let x := &a; let y := &b;
+    if x->1.* * x->2.* * y->2.* < 2000000 : return x.*.mul(b);        -- shorter than to start the threads
+    let answer := matrix.init(x->1.*, y->2.*); let z := &answer;
+    let job := .[ulong; 6] { x->0.* as ulong, y->0.* as ulong, z->0.* as ulong, x->1.*, x->2.*, y->2.* };
+    parallel(x->1.* as int, ::par_mul_part, &job);
+    return answer;
+}

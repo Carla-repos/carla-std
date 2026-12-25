@@ -1,3 +1,4 @@
+-- exit_group (0xE7 in x86_64, 0x5E in arm64): when `main` returns, the other threads end too
 constexpr(runa: arch == xtensa_lx7)
 { void app_main = fn() { main(); } }
 
@@ -5,13 +6,13 @@ constexpr(runa: arch == avr)
 { void _start = fn() { main(); } }
 
 constexpr(runa: arch == x86_64 and os == Linux)
-{ void _start = fn() { syscall! 0x3C(main()); } }
+{ void _start = fn() { syscall! 0xE7(main()); } }
 
 constexpr(runa: arch == x86_64 and os == Windows)
 { int _start = fn() { return main(); } }
 
 constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)
-{ void _start = fn() { syscall! 0x5D(main()); } }
+{ void _start = fn() { syscall! 0x5E(main()); } }
 
 -- macOS (XNU): the BSD numbers, in x16 (Morgana's aarch64-darwin); exit is 1
 constexpr(runa: arch == aarch64 and os == Darwin)

@@ -1,0 +1,229 @@
+-- One way to use the pins and buses of the Arduino Uno, the ESP32 and the STM32F103 ("blue pill"):
+-- the same program compiles for the three.
+--
+--     hal_start();                             -- first of all: the clock and the time
+--     let led := gpio.init(LED);
+--     led.output();
+--     while true { led.toggle(); delay_ms(500 as uint32); }
+--
+--   gpio      init(n)  output  input  input_pullup  high  low  write  toggle  read  pulse
+--             start_pwm  pwm(0..255)  start_analog  analog (0..ANALOG_MAX)
+--   uart      init(baud)  print  println  put  write  flush  ready  get  read_line
+--   spi       init(select, hz)  begin  end  swap  write  exchange
+--   i2c       init(sda, scl, khz)  found  write  read  set  get        (the address has 7 bits)
+--   ticker    init(ms)  due                  -- something each so many ms, without stopping
+--   button    init(pin)  pressed             -- to the ground, without the bounces
+--   time      millis  micros  delay_ms  delay_us
+--
+--   chip_clock  init()  micros  delay_us     -- the time as an object, for the drivers of `embedded`
+--
+-- This is one HAL, not the only one: what it gives fits in the concepts of `embedded` (Pin, Serial, SpiBus,
+-- I2cBus, Clock...), and a driver written for those takes these types, others, or a mix.
+--
+-- A pin that is known when compiling is faster as `pins.d13.high()` (Uno: d0..d13, a0..a5), `pins.io2`
+-- (ESP32) or `pins.pc13` (STM32): one instruction. LED, SDA and SCL are the ones of each board.
+
+@outside { ..@import("strings"); }
+our ..@import("hal_uno");
+our ..@import("hal_esp32");
+our ..@import("hal_stm32");
+
+our ..@import("embedded");
+
+-- ------------------------------------------------------------------------------------------- pins
+
+using gpio = |int, int, int|;                   -- its number, where it is in the chip, and its bit
+extend gpio {
+    gpio init = fn(int n) { return n, pin_where(n), pin_bit(n); }
+    @for f in (output, input, input_pullup) { void $f = fn(self) { pin_$f(self->0.*); } }
+    @for f in (high, low, toggle) { void $f = fn(self) { fast_$f(self->1.*, self->2.*); } }
+    bool read  = fn(self) { fast_read(self->1.*, self->2.*) }
+    void write = fn(self, bool on) { if on { fast_high(self->1.*, self->2.*); } else { fast_low(self->1.*, self->2.*); } }
+    void pulse = fn(self, int us) { pin_high(self->0.*); delay_us(us); pin_low(self->0.*); }
+    void start_pwm    = fn(self) { hal_pwm_start(self->0.*); }
+    void pwm          = fn(self, uint8 duty) { hal_pwm_write(self->0.*, duty); }
+    void start_analog = fn(self) { hal_adc_start(self->0.*); }
+    int analog        = fn(self) { hal_adc_read(self->0.*) }
+}
+
+using button = |int, bool, uint32|;             -- the pin, if it's down, and since when it's stable
+extend button {
+    button init = fn(int n) { pin_input_pullup(n); return n, false, millis(); }
+    -- True once for each time that it goes down
+    bool pressed = fn(self) {
+        let down := !pin_read(self->0.*);
+        let now := millis();
+        if down == self->1.* || now - self->2.* < 20 : return false;
+        self->1.* = down;
+        self->2.* = now;
+        return down;
+    }
+}
+
+using ticker = |uint32, uint32|;                -- how many ms, and the last time
+extend ticker {
+    ticker init = fn(uint32 ms) { return ms, millis(); }
+    bool due = fn(self) {
+        if millis() - self->1.* < self->0.* : return false;
+        self->1.* += self->0.*;                 -- a late one doesn't move the next ones
+        return true;
+    }
+}
+
+uint32 hal_micros = fn() { micros() }            -- in the `extend`, `micros` is the method
+void hal_delay    = fn(int us) { delay_us(us); }
+using chip_clock = |int|;
+extend chip_clock {
+    chip_clock init = fn() { return 0,; }
+    uint32 micros = fn(self) { hal_micros() }
+    void delay_us = fn(self, int us) { hal_delay(us); }
+}
+
+-- ----------------------------------------------------------------------------------------- serial
+
+using uart = |uint32|;
+extend uart {
+    uart init = fn(uint32 baud) { hal_uart_start(baud); return baud,; }
+    void put   = fn(self, uint8 v) { hal_uart_put(v); }
+    void write = fn(self, byte* data, ulong count) {
+        let i := 0 as ulong;
+        while i < count { hal_uart_put(data[i] as uint8); i++; }
+    }
+    void flush = fn(self) { hal_uart_flush(); }
+    bool ready = fn(self) { hal_uart_ready() }
+    uint8 get  = fn(self) { hal_uart_get() }
+    -- Up to the end of the line (that isn't stored) or `room` bytes: how many
+    int read_line = fn(self, byte* to, int room) {
+        let n := 0;
+        while n < room {
+            let c := hal_uart_get();
+            if c == 10 : return n;
+            if c != 13 { to[n] = c as byte; n++; }
+        }
+        return n;
+    }
+
+    void print = fn(self, c_strz s) { let i := 0; while s[i] != 0 { hal_uart_put(s[i] as uint8); i++; } }
+    void print = fn(self, string s) { let o := &s; let from := o->1.*; let i := 0 as ulong; while i < o->0.* { hal_uart_put(from[i] as uint8); i++; } }
+    void print = fn(self, bool v) { if v { self.*.print("true"); } else { self.*.print("false"); } }
+    @for |t, wide| in (|uint8, uint32|, |uint16, uint32|, |uint32, uint32|, |uint, uint32|) {
+        void print = fn(self, $t v) { serial_number(v as $wide); }
+    }
+    @for t in (int8, int16, int32, int) {
+        void print = fn(self, $t v) {
+            if v < 0 { hal_uart_put(45 as uint8); serial_number(0 as uint32 - .(v as int32) as uint32); }
+            else { serial_number(v as uint32); }
+        }
+    }
+    @for t in (c_strz, string, bool, uint8, uint16, uint32, uint, int8, int16, int32, int) {
+        void println = fn(self, $t v) { self.*.print(v); hal_uart_put(13 as uint8); hal_uart_put(10 as uint8); }
+    }
+}
+void serial_number = fn(uint32 v) {
+    let digits := .[uint8; 10] { 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8, 0 as uint8 };
+    let left := v;
+    let n := 0;
+    while left > 9 { digits[n] = .(left % 10) as uint8; left = left / 10; n++; }
+    hal_uart_put(left as uint8 + 48);
+    while n > 0 { n -= 1; hal_uart_put(digits[n] + 48); }
+}
+
+-- -------------------------------------------------------------------------------------------- SPI
+
+using spi = |int|;                              -- the pin that selects the other side (low while it talks)
+extend spi {
+    spi init = fn(int select, uint32 hz) { hal_spi_start(hz); pin_output(select); pin_high(select); return select,; }
+    void begin = fn(self) { pin_low(self->0.*); }
+    void end   = fn(self) { pin_high(self->0.*); }
+    uint8 swap = fn(self, uint8 v) { hal_spi_byte(v) }
+    void write = fn(self, byte* data, int count) { hal_spi_write(data, count); }
+    -- Sends each byte, and leaves in its place the one that came
+    void exchange = fn(self, byte* data, int count) { hal_spi_exchange(data, count); }
+}
+
+-- -------------------------------------------------------------------------------------------- I2C
+-- Made with the pins, so any two do. In the Uno, SDA and SCL use the I2C of the chip.
+
+using i2c = |int, int, int|;                    -- SDA, SCL, and half of the time of a bit, in us (0: of the chip)
+extend i2c {
+    i2c init = fn(int sda, int scl, int khz) {
+        if hal_twi_start(sda, scl, khz) : return sda, scl, 0;
+        let half_bit := 500 / khz;
+        if half_bit < 1 { half_bit = 1; }
+        wire_start(sda);
+        wire_start(scl);
+        return sda, scl, half_bit;
+    }
+    void wait = fn(self) { delay_us(self->2.*); }
+    -- The clock goes up, when the other side lets it (up to 1 ms)
+    void clock_up = fn(self) {
+        wire_high(self->1.*);
+        let tries := 0;
+        while !pin_read(self->1.*) && tries < 1000 { delay_us(1); tries++; }
+        self.*.wait();
+    }
+    void start = fn(self) {
+        if self->2.* == 0 { hal_twi_begin(); return; }
+        wire_high(self->0.*); self.*.wait(); self.*.clock_up();
+        wire_low(self->0.*); self.*.wait(); wire_low(self->1.*); self.*.wait();
+    }
+    void stop = fn(self) {
+        if self->2.* == 0 { hal_twi_end(); return; }
+        wire_low(self->0.*); self.*.wait(); self.*.clock_up(); wire_high(self->0.*); self.*.wait();
+    }
+    void bit_out = fn(self, bool on) {
+        if on { wire_high(self->0.*); } else { wire_low(self->0.*); }
+        self.*.wait(); self.*.clock_up(); wire_low(self->1.*);
+    }
+    bool bit_in = fn(self) {
+        wire_high(self->0.*); self.*.wait(); self.*.clock_up();
+        let on := pin_read(self->0.*);
+        wire_low(self->1.*);
+        return on;
+    }
+    -- True if somebody answered
+    bool byte_out = fn(self, uint8 v) {
+        if self->2.* == 0 : return hal_twi_out(v);
+        let mask := 128 as uint8;
+        while mask != 0 { self.*.bit_out(.(v & mask) != 0); mask = mask >> 1; }
+        return !self.*.bit_in();
+    }
+    uint8 byte_in = fn(self, bool more) {
+        if self->2.* == 0 : return hal_twi_in(more);
+        let v := 0 as uint8;
+        let i := 0;
+        while i < 8 { v = v << 1; if self.*.bit_in() { v = v | 1; } i++; }
+        self.*.bit_out(!more);
+        return v;
+    }
+
+    bool found = fn(self, uint8 address) { self.*.start(); let ok := self.*.byte_out(address << 1); self.*.stop(); return ok; }
+    bool write = fn(self, uint8 address, byte* data, int count) {
+        self.*.start();
+        let ok := self.*.byte_out(address << 1);
+        let i := 0;
+        while ok && i < count { ok = self.*.byte_out(data[i] as uint8); i++; }
+        self.*.stop();
+        return ok;
+    }
+    bool read = fn(self, uint8 address, byte* data, int count) {
+        self.*.start();
+        let ok := self.*.byte_out(address << 1 | 1);
+        let i := 0;
+        while ok && i < count { data[i] = self.*.byte_in(i + 1 < count) as byte; i++; }
+        self.*.stop();
+        return ok;
+    }
+    -- The registers of a device
+    bool set = fn(self, uint8 address, uint8 register, uint8 v) {
+        let both := .[byte; 2] { register as byte, v as byte };
+        return self.*.write(address, &both as byte*, 2);
+    }
+    |uint8, bool| get = fn(self, uint8 address, uint8 register) {
+        self.*.start();
+        let ok := self.*.byte_out(address << 1) && self.*.byte_out(register);
+        let v := .[byte; 1] { 0 as byte };
+        if ok { ok = self.*.read(address, &v as byte*, 1); } else { self.*.stop(); }
+        return v[0] as uint8, ok;
+    }
+}

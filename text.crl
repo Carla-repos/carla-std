@@ -1,0 +1,520 @@
+-- The methods of a text. `string`, `heap_string` and `c_strz` have the same ones, and where one of
+-- them receives another text it can be of any of the three, or one byte.
+--
+--   look      is_empty  at  first  last  view  equals  equals_ignore_case  compare  hash
+--             index_of  last_index_of  contains  count_of  starts_with  ends_with
+--             is_ascii  is_utf8  letters  is_integer
+--   cut       substring  take  skip  take_last  skip_last  trimmed  trimmed_start  trimmed_end
+--             before  after  without_prefix  without_suffix  split  lines  words
+--   make      copy  plus  upper  lower  reversed  repeated  replaced  pad_start  pad_end
+--   read      to_int  to_uint  to_bool    (|value, ok|)
+--
+-- The ones that cut return a `string` that looks at the same bytes: they cost nothing, need no
+-- `deinit`, and live as long as the text. The ones that make return a `heap_string`, which has a NUL
+-- at the end and is yours to `deinit`.
+--
+-- `text_buf` builds a text piece by piece.
+
+@outside {
+    ..@import("concepts");
+    ..@import("mem");
+}
+
+-- ---------------------------------------------------------------- shared by the three types
+
+string text_at = fn(byte* at, ulong size) { return size, at as c_strz; }
+
+-- A new text of `size` bytes, with the NUL already there.
+byte* text_new = fn(ulong size) {
+    let out := alloc(size + 1);
+    out[size] = 0;
+    out
+}
+
+byte text_lower = fn(byte c) { if .(c as uint8) - 65 < 26 { return c + 32; } c }
+byte text_upper = fn(byte c) { if .(c as uint8) - 97 < 26 { return c - 32; } c }
+
+ulong text_last_find = fn(byte* at, ulong bytes, byte* what, ulong size) {
+    if size > bytes : return bytes;
+    let i := bytes - size + 1;
+    while i > 0 {
+        i -= 1;
+        if mem_same(at + i, what, size) : return i;
+    }
+    return bytes;
+}
+
+ulong text_count = fn(byte* at, ulong bytes, byte* what, ulong size) {
+    if size == 0 : return 0 as ulong;
+    let n := 0 as ulong;
+    let i := 0 as ulong;
+    while i < bytes {
+        i += mem_find(at + i, bytes - i, what, size);
+        if i < bytes { n++; i += size; }
+    }
+    return n;
+}
+
+-- FNV-1a, 8 bytes at a time, and mixed at the end.
+uint64 text_hash = fn(byte* at, ulong bytes) {
+    let prime := 0x100000001B3 as uint64;
+    let h := 0x4BF29CE484222325 as uint64 ^ bytes as uint64;
+    let i := 0 as ulong;
+    constexpr(runa: arch == x86_64 or arch == aarch64) {
+        while i + 8 <= bytes {
+            h = .(h ^ .(.(at + i) as uint64*).*) * prime;
+            h = h ^ .(h >> 32);
+            i += 8;
+        }
+    }
+    while i < bytes { h = .(h ^ .(at[i] as uint8 as uint64)) * prime; i++; }
+    h = .(h ^ .(h >> 33)) * prime;
+    h ^ .(h >> 29)
+}
+
+-- The number at the start of the text. `ok` only if all of it is the number.
+|uint64, bool| text_number = fn(byte* at, ulong bytes, uint64 base) {
+    let v := 0 as uint64;
+    if bytes == 0 : return v, false;
+    let i := 0 as ulong;
+    while i < bytes {
+        let c := at[i] as uint8;
+        let digit := 99 as uint64;
+        if c - 48 < 10 { digit = .(c - 48) as uint64; }
+        else if .(c | 32) - 97 < 26 { digit = .(.(c | 32) - 87) as uint64; }
+        else if c == 95 && i > 0 { i++; continue; }        -- 1_000_000
+        if digit >= base : return v, false;
+
+        let next := v * base + digit;
+        if v > 0x1999999999999999 / base * 10 {             -- can it be too big?
+            if .(next - digit) / base != v || next < digit : return v, false;
+        }
+        v = next;
+        i++;
+    }
+    return v, true;
+}
+
+bool text_utf8 = fn(byte* at, ulong bytes) {
+    let i := 0 as ulong;
+    while i < bytes {
+        let c := at[i] as uint8 as uint32;
+        i++;
+        if c < 0x80 : continue;
+        let more := 0;
+        let least := 0 as uint32;
+        if c >= 0xC2 && c < 0xE0 { more = 1; least = 0x80 as uint32; c = c & 0x1F; }
+        else if c >= 0xE0 && c < 0xF0 { more = 2; least = 0x800 as uint32; c = c & 0x0F; }
+        else if c >= 0xF0 && c < 0xF5 { more = 3; least = 0x10000 as uint32; c = c & 0x07; }
+        else { return false; }
+        while more > 0 {
+            if i >= bytes : return false;
+            let d := at[i] as uint8 as uint32;
+            if d & 0xC0 != 0x80 : return false;
+            c = .(c << 6) | .(d & 0x3F);
+            i++;
+            more -= 1;
+        }
+        if c < least || c > 0x10FFFF : return false;
+        if c >= 0xD800 && c < 0xE000 : return false;
+    }
+    return true;
+}
+
+-- ------------------------------------------------------------------ one piece after the other
+
+-- let it := line.split(","); let part := ""::view();
+-- while it.next(&part) { ... }
+using splitter = |string, string, int|;      -- what is left, the separator, how it cuts
+
+const SPLIT_TEXT  := 0;
+const SPLIT_LINES := 1;
+const SPLIT_WORDS := 2;
+const SPLIT_END   := 3;
+
+extend splitter {
+    bool next = fn(self, string* part) {
+        let kind := self->2.*;
+        if kind == SPLIT_END : return false;
+        if var left, rest := self->0.*; false {}
+        let at := rest as byte*;
+
+        if kind == SPLIT_WORDS {
+            while left > 0 && at[0].is_space() { at = at + 1; left -= 1; }
+            if left == 0 { self->2.* = SPLIT_END; return false; }
+            let n := 0 as ulong;
+            while n < left && !at[n].is_space() { n++; }
+            part.* = text_at(at, n);
+            self->0.* = text_at(at + n, left - n);
+            return true;
+        }
+
+        if var size, sep := self->1.*; false {}
+        let n := left;
+        if size == 1 { n = mem_index(at, sep[0], left); }
+        else if size > 1 { n = mem_find(at, left, sep as byte*, size); }
+
+        if n == left {
+            self->2.* = SPLIT_END;
+            -- the last line usually ends too: there isn't an empty one after it
+            if kind == SPLIT_LINES && left == 0 : return false;
+        } else { self->0.* = text_at(at + n + size, left - n - size); }
+
+        if kind == SPLIT_LINES && n > 0 { if at[n - 1] == 13 { n -= 1; } }
+        part.* = text_at(at, n);
+        return true;
+    }
+
+    -- How many are left. It doesn't move.
+    ulong count = fn(self) {
+        let copy := self.*;
+        let part := self->0.*;
+        let n := 0 as ulong;
+        while copy.next(&part) { n++; }
+        n
+    }
+}
+
+-- ------------------------------------------------------------------------------- the methods
+
+@for t in (string, heap_string, c_strz) { extend $t {
+    string view = fn(self) { text_at(self.*.data(), self.*.size()) }
+
+    bool is_empty = fn(self) { self.*.size() == 0 }
+    -- 0 outside of the text
+    byte at = fn(self, ulong i) { if i < self.*.size() { return self.*.data()[i]; } 0 as byte }
+    byte first = fn(self) { self.*.at(0 as ulong) }
+    byte last = fn(self) { self.*.at(self.*.size() - 1) }
+    uint64 hash = fn(self) { text_hash(self.*.data(), self.*.size()) }
+
+    -- From the byte `from` to the one before `to`. What is outside of the text is left out.
+    string substring = fn(self, ulong from, ulong to) {
+        let n := self.*.size();
+        let end := to;
+        if end > n { end = n; }
+        let start := from;
+        if start > end { start = end; }
+        text_at(self.*.data() + start, end - start)
+    }
+    string take = fn(self, ulong n) { self.*.substring(0 as ulong, n) }
+    string skip = fn(self, ulong n) { self.*.substring(n, self.*.size()) }
+    string take_last = fn(self, ulong n) {
+        let size := self.*.size();
+        if n > size : return self.*.view();
+        return self.*.substring(size - n, size);
+    }
+    string skip_last = fn(self, ulong n) {
+        let size := self.*.size();
+        if n > size : return self.*.substring(0 as ulong, 0 as ulong);
+        return self.*.substring(0 as ulong, size - n);
+    }
+
+    string trimmed_start = fn(self) {
+        let at := self.*.data();
+        let n := self.*.size();
+        while n > 0 && at[0].is_space() { at = at + 1; n -= 1; }
+        text_at(at, n)
+    }
+    string trimmed_end = fn(self) {
+        let at := self.*.data();
+        let n := self.*.size();
+        while n > 0 && at[n - 1].is_space() { n -= 1; }
+        text_at(at, n)
+    }
+    string trimmed = fn(self) { let s := self.*.trimmed_start(); s.trimmed_end() }
+
+    splitter lines = fn(self) { return self.*.view(), text_at("\n" as byte*, 1 as ulong), SPLIT_LINES; }
+    splitter words = fn(self) { return self.*.view(), text_at("" as byte*, 0 as ulong), SPLIT_WORDS; }
+
+    bool is_ascii = fn(self) {
+        let at := self.*.data();
+        let n := self.*.size();
+        let i := 0 as ulong;
+        while i < n { if at[i] < 0 { return false; } i++; }
+        return true;
+    }
+    bool is_utf8 = fn(self) { text_utf8(self.*.data(), self.*.size()) }
+    -- How many code points of UTF-8 it has.
+    ulong letters = fn(self) {
+        let at := self.*.data();
+        let n := self.*.size();
+        let i := 0 as ulong;
+        let out := 0 as ulong;
+        while i < n { if at[i] as uint8 & 0xC0 != 0x80 { out++; } i++; }
+        out
+    }
+
+    -- ------------------------------------------------------------------ numbers in the text
+    |uint64, bool| to_uint = fn(self, int base) { text_number(self.*.data(), self.*.size(), base as uint64) }
+    |uint64, bool| to_uint = fn(self) { text_number(self.*.data(), self.*.size(), 10 as uint64) }
+    |int64, bool| to_int = fn(self, int base) {
+        let at := self.*.data();
+        let n := self.*.size();
+        let minus := false;
+        if n > 0 {
+            if at[0] == 45 || at[0] == 43 { minus = at[0] == 45; at = at + 1; n -= 1; }
+        }
+        if var v, ok := text_number(at, n, base as uint64); false {}
+        if !ok : return 0 as int64, false;
+        if minus {
+            if v > 0x8000000000000000 : return 0 as int64, false;
+            return .(0 as uint64 - v) as int64, true;
+        }
+        if v >= 0x8000000000000000 : return 0 as int64, false;
+        return v as int64, true;
+    }
+    |int64, bool| to_int = fn(self) { self.*.to_int(10) }
+    bool is_integer = fn(self) { if var _v, ok := self.*.to_int(10); false {} ok }
+    |bool, bool| to_bool = fn(self) {
+        if self.*.equals("true") : return true, true;
+        return false, self.*.equals("false");
+    }
+
+    -- -------------------------------------------------------------------------- new texts
+    heap_string copy = fn(self) {
+        let n := self.*.size();
+        let out := text_new(n);
+        mem_copy(out, self.*.data(), n);
+        return n, out as c_strz;
+    }
+    heap_string upper = fn(self) {
+        let n := self.*.size(); let at := self.*.data(); let out := text_new(n);
+        let i := 0 as ulong;
+        while i < n { out[i] = text_upper(at[i]); i++; }
+        return n, out as c_strz;
+    }
+    heap_string lower = fn(self) {
+        let n := self.*.size(); let at := self.*.data(); let out := text_new(n);
+        let i := 0 as ulong;
+        while i < n { out[i] = text_lower(at[i]); i++; }
+        return n, out as c_strz;
+    }
+    -- The code points in the opposite order: an accented letter is still one.
+    heap_string reversed = fn(self) {
+        let n := self.*.size(); let at := self.*.data(); let out := text_new(n);
+        let i := 0 as ulong;
+        while i < n {
+            let size := 1 as ulong;
+            while i + size < n && at[i + size] as uint8 & 0xC0 == 0x80 { size++; }
+            mem_copy(out + n - i - size, at + i, size);
+            i += size;
+        }
+        return n, out as c_strz;
+    }
+    heap_string repeated = fn(self, ulong times) {
+        let n := self.*.size();
+        let total := n * times;
+        let out := text_new(total);
+        -- each copy doubles what is there
+        if total > 0 {
+            mem_copy(out, self.*.data(), n);
+            let done := n;
+            while done < total {
+                let more := done;
+                if more > total - done { more = total - done; }
+                mem_copy(out + done, out, more);
+                done += more;
+            }
+        }
+        return total, out as c_strz;
+    }
+    heap_string pad_start = fn(self, ulong width, byte with) {
+        let n := self.*.size();
+        if n >= width : return self.*.copy();
+        let out := text_new(width);
+        mem_fill(out, with, width - n);
+        mem_copy(out + width - n, self.*.data(), n);
+        return width, out as c_strz;
+    }
+    heap_string pad_end = fn(self, ulong width, byte with) {
+        let n := self.*.size();
+        if n >= width : return self.*.copy();
+        let out := text_new(width);
+        mem_copy(out, self.*.data(), n);
+        mem_fill(out + n, with, width - n);
+        return width, out as c_strz;
+    }
+
+    -- ------------------------------------------------------------------------- with a byte
+    -- A place that doesn't exist is the size of the text.
+    ulong index_of      = fn(self, byte what) { mem_index(self.*.data(), what, self.*.size()) }
+    ulong last_index_of = fn(self, byte what) { mem_last(self.*.data(), what, self.*.size()) }
+    bool contains       = fn(self, byte what) { self.*.index_of(what) < self.*.size() }
+    bool starts_with    = fn(self, byte what) { !self.*.is_empty() && self.*.first() == what }
+    bool ends_with      = fn(self, byte what) { !self.*.is_empty() && self.*.last() == what }
+    ulong count_of      = fn(self, byte what) { let one := what; text_count(self.*.data(), self.*.size(), &one, 1 as ulong) }
+
+    -- ----------------------------------------------------------------------- with a text
+    @for o in (string, heap_string, c_strz) {
+        bool equals = fn(self, $o other) { memeq(self.*, other) }
+        int compare = fn(self, $o other) {          -- -1, 0 or 1
+            let order := memcmp(self.*, other);
+            .(order > 0) as int - .(order < 0) as int
+        }
+        bool equals_ignore_case = fn(self, $o other) {
+            let n := self.*.size();
+            if other.size() != n : return false;
+            let a := self.*.data();
+            let b := other.data();
+            let i := 0 as ulong;
+            while i < n {
+                if text_lower(a[i]) != text_lower(b[i]) : return false;
+                i++;
+            }
+            return true;
+        }
+
+        ulong index_of = fn(self, $o what) { mem_find(self.*.data(), self.*.size(), what.data(), what.size()) }
+        ulong last_index_of = fn(self, $o what) { text_last_find(self.*.data(), self.*.size(), what.data(), what.size()) }
+        bool contains = fn(self, $o what) { what.size() == 0 || self.*.index_of(what) < self.*.size() }
+        ulong count_of = fn(self, $o what) { text_count(self.*.data(), self.*.size(), what.data(), what.size()) }
+        bool starts_with = fn(self, $o what) {
+            let n := what.size();
+            n <= self.*.size() && mem_same(self.*.data(), what.data(), n)
+        }
+        bool ends_with = fn(self, $o what) {
+            let n := what.size();
+            let size := self.*.size();
+            n <= size && mem_same(self.*.data() + size - n, what.data(), n)
+        }
+
+        string without_prefix = fn(self, $o what) {
+            if self.*.starts_with(what) : return self.*.skip(what.size());
+            return self.*.view();
+        }
+        string without_suffix = fn(self, $o what) {
+            if self.*.ends_with(what) : return self.*.skip_last(what.size());
+            return self.*.view();
+        }
+        -- Around the first `what`. Without one, `before` is everything and `after` is empty.
+        string before = fn(self, $o what) { self.*.take(self.*.index_of(what)) }
+        string after = fn(self, $o what) { self.*.skip(self.*.index_of(what) + what.size()) }
+        splitter split = fn(self, $o by) { return self.*.view(), by.view(), SPLIT_TEXT; }
+
+        heap_string plus = fn(self, $o other) {
+            let n := self.*.size();
+            let m := other.size();
+            let out := text_new(n + m);
+            mem_copy(out, self.*.data(), n);
+            mem_copy(out + n, other.data(), m);
+            return n + m, out as c_strz;
+        }
+        heap_string replaced = fn(self, $o old, $o new) {
+            let n := self.*.size(); let at := self.*.data();
+            let a := old.size(); let b := new.size();
+            let times := text_count(at, n, old.data(), a);
+            let total := n + times * b - times * a;
+            let out := text_new(total);
+            let i := 0 as ulong;
+            let to := out;
+            while times > 0 {
+                let next := mem_find(at + i, n - i, old.data(), a);
+                mem_copy(to, at + i, next);
+                mem_copy(to + next, new.data(), b);
+                to = to + next + b;
+                i += next + a;
+                times -= 1;
+            }
+            mem_copy(to, at + i, n - i);
+            return total, out as c_strz;
+        }
+    }
+} }
+
+-- The texts of a list, with `between` in the middle of them.
+heap_string join = fn<T: Text, U: Text>(T* list, ulong count, U between) {
+    let total := 0 as ulong;
+    let i := 0 as ulong;
+    while i < count { let one := list[i]; total += one.size(); i++; }
+    if count > 1 { total += between.size() * .(count - 1); }
+
+    let out := text_new(total);
+    let to := out;
+    i = 0 as ulong;
+    while i < count {
+        if i > 0 { mem_copy(to, between.data(), between.size()); to = to + between.size(); }
+        let one := list[i];
+        mem_copy(to, one.data(), one.size());
+        to = to + one.size();
+        i++;
+    }
+    return total, out as c_strz;
+}
+
+-- ------------------------------------------------------------------------ a text that grows
+
+using text_buf = |byte*, ulong, ulong|;      -- the bytes, how many there are, how many fit
+
+extend text_buf {
+    text_buf init = fn(ulong cap) {
+        let size := cap;
+        if size < 32 { size = 32 as ulong; }
+        return alloc(size), 0 as ulong, size;
+    }
+    text_buf init = fn() { text_buf.init(4096 as ulong) }
+    void deinit = fn(self) { dump(self->0.*); self->1.* = 0 as ulong; self->2.* = 0 as ulong; }
+
+    ulong size = fn(self) { self->1.* }
+    byte* data = fn(self) { self->0.* }
+    string view = fn(self) { text_at(self->0.*, self->1.*) }
+    void clear = fn(self) { self->1.* = 0 as ulong; }
+
+    -- There is always room for `more` bytes and a NUL after it.
+    void reserve = fn(self, ulong more) {
+        let need := self->1.* + more + 1;
+        if need > self->2.* {
+            let cap := self->2.* * 2;
+            if cap < need { cap = need; }
+            let bigger := alloc(cap);
+            mem_copy(bigger, self->0.*, self->1.*);
+            dump(self->0.*);
+            self->0.* = bigger;
+            self->2.* = cap;
+        }
+    }
+    void write = fn(self, byte* from, ulong bytes) {
+        self.*.reserve(bytes);
+        mem_copy(self->0.* + self->1.*, from, bytes);
+        self->1.* += bytes;
+    }
+
+    void push = fn(self, byte c) {
+        self.*.reserve(1 as ulong);
+        let at := self->0.*;
+        at[self->1.*] = c;
+        self->1.* += 1;
+    }
+    @for o in (string, heap_string, c_strz) {
+        void push = fn(self, $o text) { self.*.write(text.data(), text.size()); }
+    }
+    void push = fn(self, uint64 v) {
+        self.*.reserve(20 as ulong);
+        let digits := 1 as ulong;
+        let left := v / 10;
+        while left > 0 { digits++; left = left / 10; }
+        let at := self->0.* + self->1.*;
+        let i := digits;
+        left = v;
+        while i > 0 { i -= 1; at[i] = .(left % 10 + 48) as byte; left = left / 10; }
+        self->1.* += digits;
+    }
+    void push = fn(self, int64 v) {
+        if v < 0 { self.*.push(45 as byte); self.*.push(.(0 as uint64 - .(v as uint64))); }
+        else { self.*.push(v as uint64); }
+    }
+    void push = fn(self, int v) { self.*.push(v as int64); }
+    void push = fn(self, ulong v) { self.*.push(v as uint64); }
+
+    -- With a NUL, valid until the next change.
+    c_strz as_cstr = fn(self) {
+        self.*.reserve(0 as ulong);
+        let at := self->0.*;
+        at[self->1.*] = 0;
+        at as c_strz
+    }
+    -- The text itself, without a copy. The `text_buf` can't be used after this.
+    heap_string finish = fn(self) {
+        let text := self.*.as_cstr();
+        return self->1.*, text;
+    }
+}

@@ -1,0 +1,208 @@
+-- The chip of `hal` for the Arduino Uno (ATmega328P at 16 MHz): see hal.crl.
+-- Pins: 0..13 are the ones of the board, 14..19 are A0..A5. PWM: 3, 5, 6, 9, 10, 11.
+-- `millis` and `micros` use the timer 0 (so 5 and 6 go at 976 Hz, the others at 490).
+
+constexpr(runa: arch == avr) {
+    extern uint32 __carla_avr_ticks = fn();
+    extern uint32 __carla_avr_overflows = fn();
+    extern void __carla_avr_wait = fn(uint16 times);
+
+    our const LED        := 13;
+    our const ANALOG_MAX := 1023;
+    our const SDA        := 18;
+    our const SCL        := 19;
+
+    -- Pins known when compiling: one instruction (`sbi`, `cbi`), 2 cycles, that nothing interrupts
+    @define UNO_PIN(NAME, IN, DDR, PORT, B, MASK) {
+        namespace NAME {
+            void output       = fn() { reg[mem, DDR, 8, B..=B] = 0b1; }
+            void input        = fn() { reg[mem, DDR, 8, B..=B] = 0b0; reg[mem, PORT, 8, B..=B] = 0b0; }
+            void input_pullup = fn() { reg[mem, DDR, 8, B..=B] = 0b0; reg[mem, PORT, 8, B..=B] = 0b1; }
+            void high         = fn() { reg[mem, PORT, 8, B..=B] = 0b1; }
+            void low          = fn() { reg[mem, PORT, 8, B..=B] = 0b0; }
+            void toggle       = fn() { reg[mem, IN, 8] = MASK; }
+            void write        = fn(bool on) { if on { reg[mem, PORT, 8, B..=B] = 0b1; } else { reg[mem, PORT, 8, B..=B] = 0b0; } }
+            bool read         = fn() { reg[mem, IN, 8, B..=B].* != 0 }
+        }
+    }
+    namespace pins {
+        @for |d, b, m| in (|d0, 0, 1|, |d1, 1, 2|, |d2, 2, 4|, |d3, 3, 8|, |d4, 4, 16|, |d5, 5, 32|, |d6, 6, 64|, |d7, 7, -128|) { UNO_PIN($d, 0x29, 0x2A, 0x2B, $b, $m) }
+        @for |d, b, m| in (|d8, 0, 1|, |d9, 1, 2|, |d10, 2, 4|, |d11, 3, 8|, |d12, 4, 16|, |d13, 5, 32|) { UNO_PIN($d, 0x23, 0x24, 0x25, $b, $m) }
+        @for |d, b, m| in (|a0, 0, 1|, |a1, 1, 2|, |a2, 2, 4|, |a3, 3, 8|, |a4, 4, 16|, |a5, 5, 32|) { UNO_PIN($d, 0x26, 0x27, 0x28, $b, $m) }
+    }
+
+    -- The register IN of the pin's port; the ones of DDR and PORT come after it.
+    uint8* uno_port = fn(int pin) {
+        if pin < 8 : return 0x29 as uint8*;
+        if pin < 14 : return 0x23 as uint8*;
+        return 0x26 as uint8*;
+    }
+    uint8 uno_mask = fn(int pin) {
+        let bit := pin;
+        if bit > 13 { bit -= 14; }
+        if bit > 7 { bit -= 8; }
+        let mask := 1 as uint8;
+        if bit > 3 { mask = 16 as uint8; bit -= 4; }
+        if bit > 1 { mask = mask << 2; bit -= 2; }
+        if bit > 0 { mask = mask << 1; }
+        return mask;
+    }
+
+    void pin_low      = fn(int pin) { let p := uno_port(pin) + 2; p.* = p.* & !uno_mask(pin); }
+    void pin_high     = fn(int pin) { let p := uno_port(pin) + 2; p.* = p.* | uno_mask(pin); }
+    void pin_write    = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
+    void pin_toggle   = fn(int pin) { let p := uno_port(pin); p.* = uno_mask(pin); }
+    bool pin_read     = fn(int pin) { let p := uno_port(pin); .(p.* & uno_mask(pin)) != 0 }
+    void pin_output   = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* | uno_mask(pin); }
+    void pin_input    = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_low(pin); }
+    void pin_input_pullup = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_high(pin); }
+
+    -- For the objects: where the pin is and its bit, found only once
+    int pin_where    = fn(int pin) { uno_port(pin) as int }
+    int pin_bit      = fn(int pin) { uno_mask(pin) as int }
+    void fast_high   = fn(int where, int bit) { let p := .(where + 2) as uint8*; p.* = p.* | .(bit as uint8); }
+    void fast_low    = fn(int where, int bit) { let p := .(where + 2) as uint8*; p.* = p.* & !.(bit as uint8); }
+    void fast_toggle = fn(int where, int bit) { let p := where as uint8*; p.* = bit as uint8; }
+    bool fast_read   = fn(int where, int bit) { let p := where as uint8*; .(p.* & .(bit as uint8)) != 0 }
+
+    -- Open drain, for the wires that two sides pull down: the pin is an output of 0, or an input with the
+    -- resistor of the chip (20 to 50k: a fast or long wire needs its own). In this order it never gives 5 V.
+    void wire_start = fn(int pin) { pin_input_pullup(pin); }
+    void wire_low   = fn(int pin) { pin_low(pin); let p := uno_port(pin) + 1; p.* = p.* | uno_mask(pin); }
+    void wire_high  = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_high(pin); }
+
+    -- Time
+    void hal_start = fn() {
+        reg[mem, 0x44, 8] = 3;                      -- TCCR0A: fast PWM
+        reg[mem, 0x45, 8] = 3;                      -- TCCR0B: 16 MHz / 64, 4 us
+        reg[mem, 0x6E, 8] = 1;                      -- TIMSK0: the interrupt of each 256
+        reg[mem, 0x5F, 8, 7..=7] = 0b1;             -- interrupts on
+    }
+    uint32 micros = fn() { __carla_avr_ticks() * 4 }
+    uint32 millis = fn() { let n := __carla_avr_overflows(); n + n / 125 * 3 + n % 125 * 3 / 125 }  -- x 1.024
+    void delay_us = fn(int us) {
+        if us > 0 {
+            if us > 4000 { let from := micros(); let all := us as uint16 as uint32; while micros() - from < all {} }
+            else { __carla_avr_wait(.(us as uint16) * 4); }
+        }
+    }
+    void delay_ms = fn(uint32 ms) {
+        let from := micros();
+        let left := ms;
+        while left > 0 { while micros() - from < 1000 {} from += 1000; left -= 1; }
+    }
+
+    -- Serial
+    void hal_uart_start = fn(uint32 baud) {
+        let div := .(.(4000000 as uint32) / baud - 1) / 2;      -- 16 MHz / 8 / baud - 1, rounded
+        reg[mem, 0xC0, 8] = 2;                                  -- UCSR0A: double speed
+        reg[mem, 0xC5, 8] = .(div >> 8) as int8;
+        reg[mem, 0xC4, 8] = div as int8;
+        reg[mem, 0xC2, 8] = 6;                                  -- 8N1
+        reg[mem, 0xC1, 8] = 24;                                 -- receives and sends
+    }
+    void hal_uart_put   = fn(uint8 v) { while reg[mem, 0xC0, 8, 5..=5].* == 0 {} reg[mem, 0xC6, 8] = v as int8; }
+    void hal_uart_flush = fn() { while reg[mem, 0xC0, 8, 5..=5].* == 0 {} delay_us(200); }
+    bool hal_uart_ready = fn() { reg[mem, 0xC0, 8, 7..=7].* != 0 }
+    uint8 hal_uart_get  = fn() { while reg[mem, 0xC0, 8, 7..=7].* == 0 {} reg[mem, 0xC6, 8] as uint8 }
+
+    -- Analog, with 5 V as the maximum: 0..1023 in 104 us
+    void hal_adc_start = fn(int pin) {}
+    int hal_adc_read = fn(int pin) {
+        reg[mem, 0x7C, 8] = .(pin - 14 & 7 | 64) as int8;       -- ADMUX
+        reg[mem, 0x7A, 8] = -57;                                -- ADCSRA (0xC7): on, start, 125 kHz
+        while reg[mem, 0x7A, 8, 6..=6].* != 0 {}
+        let low := reg[mem, 0x78, 8] as uint8 as int;
+        low | .(reg[mem, 0x79, 8] as uint8 as int) << 8
+    }
+
+    -- PWM, 0..255
+    void hal_pwm_start = fn(int pin) {
+        if pin == 9 || pin == 10 { reg[mem, 0x80, 8, 0..=0] = 0b1; reg[mem, 0x81, 8] = 3; }
+        if pin == 3 || pin == 11 { reg[mem, 0xB0, 8, 0..=0] = 0b1; reg[mem, 0xB1, 8] = 4; }
+        if pin == 5 || pin == 6 { hal_start(); }
+        pin_output(pin);
+    }
+    void hal_pwm_write = fn(int pin, uint8 duty) {
+        -- 0 and 255 are the pin itself, without the peak of the timer
+        let on := duty != 0 && duty != 255;
+        if !on { pin_write(pin, duty != 0); }
+        @for |p, control, bit, compare| in (|3, 0xB0, 5, 0xB4|, |5, 0x44, 5, 0x48|, |6, 0x44, 7, 0x47|,
+                                            |9, 0x80, 7, 0x88|, |10, 0x80, 5, 0x8A|, |11, 0xB0, 7, 0xB3|) {
+            if pin == $p {
+                if on { reg[mem, $compare, 8] = duty as int8; reg[mem, $control, 8, $bit..=$bit] = 0b1; }
+                else { reg[mem, $control, 8, $bit..=$bit] = 0b0; }
+            }
+        }
+    }
+
+    -- I2C: the one of the chip, in A4 and A5. Something wrong in the wires doesn't stop the program.
+    bool hal_twi_start = fn(int sda, int scl, int khz) {
+        if sda != 18 || scl != 19 : return false;
+        wire_start(sda);
+        wire_start(scl);
+        reg[mem, 0xB9, 8] = 0;
+        reg[mem, 0xB8, 8] = .(8000 / khz - 8) as int8;
+        reg[mem, 0xBC, 8] = 4;
+        return true;
+    }
+    void uno_twi = fn(uint8 order) {
+        reg[mem, 0xBC, 8] = order as int8;
+        let tries := 0;
+        while reg[mem, 0xBC, 8, 7..=7].* == 0 && tries < 5000 { tries++; }
+    }
+    void hal_twi_begin = fn() { uno_twi(0xA4 as uint8); }
+    void hal_twi_end   = fn() {
+        reg[mem, 0xBC, 8] = -108;                               -- 0x94
+        let tries := 0;
+        while reg[mem, 0xBC, 8, 4..=4].* != 0 && tries < 5000 { tries++; }
+    }
+    bool hal_twi_out   = fn(uint8 v) {
+        reg[mem, 0xBB, 8] = v as int8;
+        uno_twi(0x84 as uint8);
+        let state := reg[mem, 0xB9, 8] as uint8 & 0xF8;
+        return state == 0x18 || state == 0x28 || state == 0x40;     -- answered: to the address or to a byte
+    }
+    uint8 hal_twi_in   = fn(bool more) {
+        if more { uno_twi(0xC4 as uint8); } else { uno_twi(0x84 as uint8); }
+        reg[mem, 0xBB, 8] as uint8
+    }
+
+    -- SPI: 13 is SCK, 11 MOSI, 12 MISO. Mode 0, the first bit is the highest.
+    void hal_spi_start = fn(uint32 hz) {
+        pin_output(10); pin_output(11); pin_output(13); pin_input(12);
+        reg[mem, 0x4D, 8] = 1;
+        if hz >= 8000000 { reg[mem, 0x4C, 8] = 0x50; }
+        else { if hz >= 2000000 { reg[mem, 0x4C, 8] = 0x51; }
+        else { if hz >= 500000 { reg[mem, 0x4C, 8] = 0x52; }
+        else { reg[mem, 0x4C, 8] = 0x53; reg[mem, 0x4D, 8] = 0; } } }
+    }
+    uint8 hal_spi_byte = fn(uint8 v) {
+        reg[mem, 0x4E, 8] = v as int8;
+        while reg[mem, 0x4D, 8, 7..=7].* == 0 {}
+        reg[mem, 0x4E, 8] as uint8
+    }
+    -- The next byte is ready while the last one goes
+    void hal_spi_write = fn(byte* data, int count) {
+        let at := data as uint8*;
+        let left := count;
+        while left > 0 {
+            reg[mem, 0x4E, 8] = at.* as int8;
+            at = at + 1;
+            left -= 1;
+            while .(reg[mem, 0x4D, 8] as int8) >= 0 {}                   -- SPIF is the sign
+        }
+        let _r := reg[mem, 0x4E, 8] as int8;
+    }
+    void hal_spi_exchange = fn(byte* data, int count) {
+        let at := data as uint8*;
+        let left := count;
+        while left > 0 {
+            reg[mem, 0x4E, 8] = at.* as int8;
+            while .(reg[mem, 0x4D, 8] as int8) >= 0 {}
+            at.* = reg[mem, 0x4E, 8] as uint8;
+            at = at + 1;
+            left -= 1;
+        }
+    }
+}

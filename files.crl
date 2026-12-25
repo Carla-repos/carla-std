@@ -1,0 +1,395 @@
+-- Files, in Linux, Android, macOS and Windows.
+--
+--     if let text, ok := read_file("notes.txt"); ok { ... text.deinit(); }
+--     write_file("notes.txt", "all of it");
+--
+--     let f := file.open("log.txt", FILE_APPEND);
+--     if f.ok() { f.write("a line\n"); f.close(); }
+--
+--     let r := reader.init(f);  while r.read_line(&line) { ... }  r.deinit();
+--     let w := writer.init(f);  w.write("...");                   w.deinit();
+--
+-- `reader` and `writer` keep a piece of the file in memory, so small reads and writes don't ask the
+-- system each time. `file.stdin()` and `file.stdout()` are files as well.
+
+@outside {
+    ..@import("text");
+    ..@import("sys");
+}
+
+our const FILE_READ   := 0;
+our const FILE_WRITE  := 1;       -- from zero: what it had is lost
+our const FILE_APPEND := 2;       -- after what it has
+our const FILE_UPDATE := 3;       -- to read and write what it has
+
+-- The mode and the numbers of each system.
+constexpr(runa: os == Windows) {
+    extern ulong CreateFileA = fn(byte* name, uint32 access, uint32 share, ulong security, uint32 what, uint32 flags, ulong template);
+    extern int32 CloseHandle = fn(ulong handle);
+    extern int32 SetFilePointerEx = fn(ulong file, int64 where, int64* now, uint32 from);
+    extern int32 DeleteFileA = fn(byte* name);
+    extern int32 MoveFileExA = fn(byte* from, byte* to, uint32 flags);
+    extern int32 CreateDirectoryA = fn(byte* name, ulong security);
+    extern int32 RemoveDirectoryA = fn(byte* name);
+}
+
+-- On an error these return less than 0.
+int file_open_raw = fn(byte* name, int mode) {
+    constexpr(runa: os == Windows) {
+        let access := 0x80000000 as uint32;
+        let what := 3 as uint32;                        -- it has to exist
+        if mode == FILE_WRITE { access = 0x40000000 as uint32; what = 2 as uint32; }
+        if mode == FILE_APPEND { access = 4 as uint32; what = 4 as uint32; }
+        if mode == FILE_UPDATE { access = 0xC0000000 as uint32; what = 4 as uint32; }
+        return CreateFileA(name, access, 7 as uint32, 0 as ulong, what, 0x80 as uint32, 0 as ulong) as int;
+    }
+    constexpr(runa: os == Darwin) {
+        let flags := 0;
+        if mode == FILE_WRITE { flags = 0x601; }
+        if mode == FILE_APPEND { flags = 0x209; }
+        if mode == FILE_UPDATE { flags = 0x202; }
+        return syscall! 0x5(name, flags, 420);
+    }
+    constexpr(runa: os == Linux or os == "android") {
+        let flags := 0;
+        if mode == FILE_WRITE { flags = 0x241; }
+        if mode == FILE_APPEND { flags = 0x441; }
+        if mode == FILE_UPDATE { flags = 0x42; }
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x101(-100, name, flags, 420); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x38(-100, name, flags, 420); }
+    }
+}
+
+int file_read_raw = fn(int handle, byte* to, ulong bytes) {
+    constexpr(runa: os == Windows) {
+        let size := bytes;
+        if size > 0x40000000 { size = 0x40000000 as ulong; }
+        let done := 0 as uint32;
+        if ReadFile(handle as ulong, to, size as uint32, &done, 0 as ulong) == 0 { return 0; }
+        return done as int;
+    }
+    constexpr(runa: os == Darwin) { return syscall! 0x3(handle, to, bytes); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x0(handle, to, bytes); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x3F(handle, to, bytes); }
+    }
+}
+
+int file_write_raw = fn(int handle, byte* from, ulong bytes) {
+    constexpr(runa: os == Windows) {
+        let size := bytes;
+        if size > 0x40000000 { size = 0x40000000 as ulong; }
+        let done := 0 as ulong;
+        if .(WriteFile(handle as ulong, from, size, &done, 0 as ulong) as int32) == 0 { return -1; }
+        return done as int;
+    }
+    constexpr(runa: os == Darwin) { return syscall! 0x4(handle, from, bytes); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x1(handle, from, bytes); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x40(handle, from, bytes); }
+    }
+}
+
+-- `from` is 0 for the start, 1 for where it is and 2 for the end.
+int file_seek_raw = fn(int handle, int where, int from) {
+    constexpr(runa: os == Windows) {
+        let now := 0 as int64;
+        if SetFilePointerEx(handle as ulong, where as int64, &now, from as uint32) == 0 { return -1; }
+        return now as int;
+    }
+    constexpr(runa: os == Darwin) { return syscall! 0xC7(handle, where, from); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x8(handle, where, from); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x3E(handle, where, from); }
+    }
+}
+
+int file_close_raw = fn(int handle) {
+    constexpr(runa: os == Windows) { return CloseHandle(handle as ulong) as int - 1; }
+    constexpr(runa: os == Darwin) { return syscall! 0x6(handle); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x3(handle); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x39(handle); }
+    }
+}
+
+-- `folder`: 1 to remove an empty folder
+int file_remove_raw = fn(byte* name, int folder) {
+    constexpr(runa: os == Windows) {
+        if folder == 1 { return .(RemoveDirectoryA(name) as int) - 1; }
+        return .(DeleteFileA(name) as int) - 1;
+    }
+    constexpr(runa: os == Darwin) {
+        if folder == 1 { return syscall! 0x89(name); }
+        return syscall! 0xA(name);
+    }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x107(-100, name, folder * 512); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x23(-100, name, folder * 512); }
+    }
+}
+
+int file_rename_raw = fn(byte* from, byte* to) {
+    constexpr(runa: os == Windows) { return .(MoveFileExA(from, to, 3 as uint32) as int) - 1; }
+    constexpr(runa: os == Darwin) { return syscall! 0x80(from, to); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x108(-100, from, -100, to); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x26(-100, from, -100, to); }
+    }
+}
+
+int file_folder_raw = fn(byte* name) {
+    constexpr(runa: os == Windows) { return .(CreateDirectoryA(name, 0 as ulong) as int) - 1; }
+    constexpr(runa: os == Darwin) { return syscall! 0x88(name, 493); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x102(-100, name, 493); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x22(-100, name, 493); }
+    }
+}
+
+-- ---------------------------------------------------------------------------------- a file
+
+using file = |int, bool|;       -- the handle, and if it is open
+
+extend file {
+    file from_handle = fn(int handle) { return handle, handle >= 0; }
+    @for |name, fd| in (|stdin, 0|, |stdout, 1|, |stderr, 2|) {
+        file $name = fn() {
+            constexpr(runa: os == Windows) { return GetStdHandle(-10 - $fd) as int, true; }
+            constexpr(runa: os ~= Windows) { return $fd, true; }
+        }
+    }
+
+    bool ok = fn(self) { self->1.* }
+    void close = fn(self) { if self->1.* { file_close_raw(self->0.*); self->1.* = false; } }
+
+    -- How many bytes came, less than asked for only at the end.
+    ulong read = fn(self, byte* to, ulong bytes) {
+        let done := 0 as ulong;
+        while done < bytes && self->1.* {
+            let n := file_read_raw(self->0.*, to + done, bytes - done);
+            if n <= 0 : break;
+            done += n as ulong;
+        }
+        return done;
+    }
+    bool write = fn(self, byte* from, ulong bytes) {
+        let done := 0 as ulong;
+        while done < bytes {
+            if !.(self->1.*) : return false;
+            let n := file_write_raw(self->0.*, from + done, bytes - done);
+            if n <= 0 : return false;
+            done += n as ulong;
+        }
+        return true;
+    }
+
+    int seek = fn(self, int where) { file_seek_raw(self->0.*, where, 0) }
+    int seek_end = fn(self) { file_seek_raw(self->0.*, 0, 2) }
+    int position = fn(self) { file_seek_raw(self->0.*, 0, 1) }
+    -- -1 for what has no size, like a pipe
+    int size = fn(self) {
+        let now := self.*.position();
+        if now < 0 : return -1;
+        let end := self.*.seek_end();
+        self.*.seek(now);
+        return end;
+    }
+
+    -- What is left of the file, in a new text.
+    heap_string read_rest = fn(self) {
+        let cap := 4096 as ulong;
+        let size := self.*.size();
+        if size > 0 { cap = .(size - self.*.position()) as ulong + 2; }
+        let out := text_buf.init(cap);
+        let now := &out;
+        while true {
+            out.reserve(4096 as ulong);
+            let room := now->2.* - now->1.* - 1;
+            let n := self.*.read(now->0.* + now->1.*, room);
+            now->1.* += n;
+            if n < room : break;
+        }
+        return out.finish();
+    }
+
+    @for t in (string, heap_string, c_strz) {
+        file open = fn($t name, int mode) {
+            let path := name.copy();
+            let handle := file_open_raw(path.data(), mode);
+            path.deinit();
+            return handle, handle >= 0;
+        }
+        bool write = fn(self, $t text) { self.*.write(text.data(), text.size()) }
+    }
+}
+
+-- ------------------------------------------------------------------------ all at once, by name
+
+@for t in (string, heap_string, c_strz) {
+    |heap_string, bool| read_file = fn($t name) {
+        let f := file.open(name, FILE_READ);
+        if !f.ok() : return ""::copy(), false;
+        let text := f.read_rest();
+        f.close();
+        return text, true;
+    }
+    @for o in (string, heap_string, c_strz) {
+        bool write_file = fn($t name, $o text) {
+            let f := file.open(name, FILE_WRITE);
+            if !f.ok() : return false;
+            let done := f.write(text);
+            f.close();
+            return done;
+        }
+        bool rename_file = fn($t from, $o to) {
+            let a := from.copy();
+            let b := to.copy();
+            let done := file_rename_raw(a.data(), b.data()) == 0;
+            a.deinit(); b.deinit();
+            return done;
+        }
+    }
+    bool file_exists = fn($t name) {
+        let f := file.open(name, FILE_READ);
+        let there := f.ok();
+        f.close();
+        return there;
+    }
+    bool remove_file = fn($t name) {
+        let path := name.copy();
+        let done := file_remove_raw(path.data(), 0) == 0;
+        path.deinit();
+        return done;
+    }
+    bool make_folder = fn($t name) {
+        let path := name.copy();
+        let done := file_folder_raw(path.data()) == 0;
+        path.deinit();
+        return done;
+    }
+    bool remove_folder = fn($t name) {
+        let path := name.copy();
+        let done := file_remove_raw(path.data(), 1) == 0;
+        path.deinit();
+        return done;
+    }
+}
+
+-- ------------------------------------------------------------------------------ with a buffer
+
+using reader = |file, byte*, ulong, ulong, ulong, bool|;    -- the memory, its size, from, to, ended
+
+extend reader {
+    reader init = fn(file from, ulong cap) { return from, alloc(cap), cap, 0 as ulong, 0 as ulong, false; }
+    reader init = fn(file from) { reader.init(from, 65536 as ulong) }
+    void deinit = fn(self) { dump(self->1.*); }         -- the file stays open
+
+    -- More bytes, after the ones that are left.
+    void fill = fn(self) {
+        let left := self->4.* - self->3.*;
+        if self->3.* > 0 {
+            mem_move(self->1.*, self->1.* + self->3.*, left);
+            self->3.* = 0 as ulong;
+            self->4.* = left;
+        }
+        if left == self->2.* {                          -- a line bigger than all of it
+            let bigger := alloc(self->2.* * 2);
+            mem_copy(bigger, self->1.*, left);
+            dump(self->1.*);
+            self->1.* = bigger;
+            self->2.* = self->2.* * 2;
+        }
+        let from := self->0;
+        let n := file_read_raw(from->0.*, self->1.* + left, self->2.* - left);
+        if n <= 0 { self->5.* = true; } else { self->4.* = left + n as ulong; }
+    }
+
+    -- The next line, without its end. It is valid until the next read.
+    bool read_line = fn(self, string* line) {
+        let seen := 0 as ulong;
+        while true {
+            let at := self->1.* + self->3.*;
+            let left := self->4.* - self->3.*;
+            let n := seen + mem_index(at + seen, 10 as byte, left - seen);
+            if n < left || self->5.* {
+                if n == left && left == 0 : return false;
+                self->3.* += n;
+                if n < left { self->3.* += 1; }
+                if n > 0 { if at[n - 1] == 13 { n -= 1; } }
+                line.* = text_at(at, n);
+                return true;
+            }
+            seen = left;
+            self.*.fill();
+        }
+        return false;
+    }
+    -- -1 at the end
+    int read_byte = fn(self) {
+        if self->3.* == self->4.* {
+            if !.(self->5.*) { self.*.fill(); }
+            if self->3.* == self->4.* : return -1;
+        }
+        let c := self->1.*[self->3.*];
+        self->3.* += 1;
+        return c as uint8 as int;
+    }
+    ulong read = fn(self, byte* to, ulong bytes) {
+        let done := 0 as ulong;
+        while done < bytes {
+            let left := self->4.* - self->3.*;
+            if left == 0 {
+                if self->5.* : break;
+                self.*.fill();
+                continue;
+            }
+            if left > bytes - done { left = bytes - done; }
+            mem_copy(to + done, self->1.* + self->3.*, left);
+            self->3.* += left;
+            done += left;
+        }
+        return done;
+    }
+}
+
+using writer = |file, byte*, ulong, ulong, bool|;           -- the memory, its size, used, all right
+
+extend writer {
+    writer init = fn(file to, ulong cap) { return to, alloc(cap), cap, 0 as ulong, true; }
+    writer init = fn(file to) { writer.init(to, 65536 as ulong) }
+
+    -- False if something couldn't be written, now or before.
+    bool flush = fn(self) {
+        let to := self->0;
+        if self->3.* > 0 {
+            if !to.*.write(self->1.*, self->3.*) { self->4.* = false; }
+            self->3.* = 0 as ulong;
+        }
+        return self->4.*;
+    }
+    bool deinit = fn(self) { let done := self.*.flush(); dump(self->1.*); return done; }     -- the file stays open
+
+    void write = fn(self, byte* from, ulong bytes) {
+        if bytes > self->2.* - self->3.* {
+            self.*.flush();
+            if bytes >= self->2.* {                     -- a big one doesn't need the copy
+                let to := self->0;
+                if !to.*.write(from, bytes) { self->4.* = false; }
+                return;
+            }
+        }
+        mem_copy(self->1.* + self->3.*, from, bytes);
+        self->3.* += bytes;
+    }
+    void write_byte = fn(self, byte c) {
+        if self->3.* == self->2.* { self.*.flush(); }
+        let at := self->1.*;
+        at[self->3.*] = c;
+        self->3.* += 1;
+    }
+    @for t in (string, heap_string, c_strz) {
+        void write = fn(self, $t text) { self.*.write(text.data(), text.size()); }
+        void write_line = fn(self, $t text) { self.*.write(text.data(), text.size()); self.*.write_byte(10 as byte); }
+    }
+}

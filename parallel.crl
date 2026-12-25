@@ -1,0 +1,149 @@
+-- What `algo` does, in all the cores: for big lists. The answers are the same as with one thread, also in the
+-- sums of floats, which don't change from one time to the other nor with the number of cores.
+--
+--   with `<`          par_sort  par_min_of  par_max_of
+--   with `compare`    par_sort_items                      (the equal ones stay in their order)
+--   any               par_sum_of  par_place_of  par_count_items
+--
+-- To start the threads takes about a quarter of a millisecond, so the small lists go to the function of `algo`:
+-- less than 40 thousand items for a sort, and 12 MB for the others, which are as fast as the memory.
+-- The two sorts use memory for another list like the one they get.
+-- For anything else there is `parallel(count, ::f, arg)`, of `threads`.
+
+@outside {
+    ..@import("algo");
+    ..@import("threads");
+    ..@import("memory");
+}
+
+const PAR_PIECES := 64;                 -- always the same, so that the sums of floats also are
+const PAR_BYTES  := 12000000;           -- a list with less than this isn't worth the threads
+const PAR_SORTS  := 40000;              -- to sort takes longer: how many items
+
+-- What the threads get is some words, and the first is the list: that says its type to them. The list goes in
+-- 64 pieces, and this is where each one starts.
+ulong par_at = fn(ulong n, int piece) { n / 64 * .(piece as ulong) + n % 64 * .(piece as ulong) / 64 }
+
+@for what in (sum_of, min_of, max_of) {
+    void par_part_$what = fn<T>(T** job, int from, int to) {
+        let list := job.*; let out := job[1]; let words := job as ulong*; let n := words[2]; let i := from;
+        while i < to { let at := par_at(n, i); out[i] = $what(list + at, par_at(n, i + 1) - at); i++; }
+    }
+    T par_$what = fn<T>(T* list, ulong n) {
+        if n * .(@sizeof(T) as ulong) < PAR_BYTES : return $what(list, n);
+        let out := .(alloc(64 * .(@sizeof(T) as ulong))) as T*;
+        let job := .[ulong; 3] { list as ulong, out as ulong, n };
+        parallel(PAR_PIECES, ::par_part_$what<T>, &job);
+        let answer := $what(out, 64 as ulong);
+        dump(out as byte*);
+        return answer;
+    }
+}
+
+void par_count_part = fn<T>(T** job, int from, int to) {
+    let list := job.*; let what := job[1]; let words := job as ulong*; let start := par_at(words[2], from);
+    let n := count_items(list + start, par_at(words[2], to) - start, what.*);
+    let _a := atomic! add(words + 3, n, .monotonic);
+}
+ulong par_count_items = fn<T>(T* list, ulong n, T what) {
+    if n * .(@sizeof(T) as ulong) < PAR_BYTES : return count_items(list, n, what);
+    let one := what; let job := .[ulong; 4] { list as ulong, &one as ulong, n, 0 as ulong };
+    parallel(PAR_PIECES, ::par_count_part<T>, &job);
+    return job[3];
+}
+
+-- Who finds one goes on being the first only if nobody finds another before it
+void par_place_part = fn<T>(T** job, int from, int to) {
+    let list := job.*; let what := job[1]; let words := job as ulong*; let best := words + 3; let at := par_at(words[2], from); let end := par_at(words[2], to);
+    while at < end {
+        if atomic! load(best, .monotonic) <= at : return;
+        let some := end - at; if some > 16384 { some = 16384 as ulong; }
+        let found := place_of(list + at, some, what.*);
+        if found < some {
+            let mine := at + found; let was := atomic! load(best, .monotonic);
+            while mine < was { let now := atomic! cas(best, was, mine, .monotonic); if now == was { return; } was = now; }
+            return;
+        }
+        at += some;
+    }
+}
+-- `n` if it isn't there
+ulong par_place_of = fn<T>(T* list, ulong n, T what) {
+    let first := n; if first > 65536 { first = 65536 as ulong; }            -- it's often near the start
+    let at := place_of(list, first, what);
+    if at < first || first == n : return at;
+    if n * .(@sizeof(T) as ulong) < PAR_BYTES : return first + place_of(list + first, n - first, what);
+    let one := what; let job := .[ulong; 4] { .(list + first) as ulong, &one as ulong, n - first, n - first };
+    parallel(PAR_PIECES, ::par_place_part<T>, &job);
+    return first + job[3];
+}
+
+-- ----------------------------------------------------------------------------------- the sorts
+-- Each piece is sorted alone, and then they are joined two by two. All the cores also work in the last joins:
+-- each one makes a part of the answer, and finds with a binary search where that part starts in the two lists.
+
+bool par_less_plain = fn<T>(T a, b) { a < b }
+bool par_less_items = fn<T>(T a, b) { a.compare(b) < 0 }
+void par_alone_plain = fn<T>(T* list, ulong n) { sort(list, n); }
+void par_alone_items = fn<T>(T* list, ulong n) { sort_items(list, n); }
+
+@for how in (plain, items) {
+    -- the words: the list, the other one, how many, pieces, how many pieces are already together
+    void par_sort_part_$how = fn<T>(T** job, int from, int to) {
+        let i := from; let words := job as ulong*; let n := words[2]; let pieces := words[3];
+        while i < to {
+            let at := n * .(i as ulong) / pieces;
+            par_alone_$how(job.* + at, n * .(.(i + 1) as ulong) / pieces - at);
+            i++;
+        }
+    }
+    ulong par_split_$how = fn<T>(T* a, ulong na, T* b, ulong nb, ulong place) {
+        let low := 0 as ulong; if place > nb { low = place - nb; }
+        let high := place; if high > na { high = na; }
+        while low < high {
+            let mid := low + .(high - low) / 2;
+            if par_less_$how(b[place - 1 - mid], a[mid]) { high = mid; } else { low = mid + 1; }
+        }
+        return low;
+    }
+    void par_join_part_$how = fn<T>(T** job, int from, int to) {
+        let i := from; let words := job as ulong*; let n := words[2]; let pieces := words[3]; let wide := words[4] as int;
+        while i < to {
+            let first := i / .(wide * 2) * .(wide * 2);
+            let start := n * .(first as ulong) / pieces; let mid := n * .(.(first + wide) as ulong) / pieces; let end := n * .(.(first + wide * 2) as ulong) / pieces;
+            let out := n * .(i as ulong) / pieces; let stop := n * .(.(i + 1) as ulong) / pieces;
+            let a := job.* + start; let b := job.* + mid; let na := mid - start; let nb := end - mid; let to_list := job[1];
+            let x := par_split_$how(a, na, b, nb, out - start); let y := out - start - x;
+            while out < stop && x < na && y < nb {
+                let one := a[x]; let two := b[y];
+                if par_less_$how(two, one) { to_list[out] = two; y++; } else { to_list[out] = one; x++; }
+                out++;
+            }
+            if out < stop {
+                if x < na { copy_items(to_list + out, a + x, stop - out); } else { copy_items(to_list + out, b + y, stop - out); }
+            }
+            i++;
+        }
+    }
+    void par_back_part_$how = fn<T>(T** job, int from, int to) {
+        let words := job as ulong*; let n := words[2]; let pieces := words[3]; let at := n * .(from as ulong) / pieces;
+        copy_items(job[1] + at, job.* + at, n * .(to as ulong) / pieces - at);
+    }
+    void par_run_$how = fn<T>(T* list, ulong n) {
+        let some := cores(); let pieces := 1;
+        while pieces < some && pieces < 64 { pieces = pieces * 2; }
+        if n < PAR_SORTS || pieces == 1 { par_alone_$how(list, n); return; }
+        let other := .(alloc(n * .(@sizeof(T) as ulong))) as T*;
+        let job := .[ulong; 5] { list as ulong, other as ulong, n, pieces as ulong, 1 as ulong };
+        parallel(pieces, ::par_sort_part_$how<T>, &job);
+        while job[4] < pieces as ulong {
+            parallel(pieces, ::par_join_part_$how<T>, &job);
+            let t := job[0]; job[0] = job[1]; job[1] = t;
+            job[4] = job[4] * 2;
+        }
+        if job[0] != list as ulong { parallel(pieces, ::par_back_part_$how<T>, &job); }
+        dump(other as byte*);
+    }
+}
+void par_sort = fn<T>(T* list, ulong n) { par_run_plain(list, n); }
+void par_sort_items = fn<T: Ordered>(T* list, ulong n) { par_run_items(list, n); }

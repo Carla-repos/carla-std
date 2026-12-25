@@ -1,13 +1,19 @@
-extern ulong GetStdHandle = fn(int id);
-extern int WriteFile = fn(ulong file, byte* data, ulong size, ulong* done, ulong overlapped);
+-- Outside, or `const sys := @import("sys");` would give them other names
+@outside {
+    extern ulong GetStdHandle = fn(int id);
+    extern int WriteFile = fn(ulong file, byte* data, ulong size, ulong* done, ulong overlapped);
 
--- llvm on a microcontroller (--larch:<chip>): the board support that Morgana puts in the program
--- (llvm/boards): the UART of the chip, or the console of ESP-IDF. Every fd goes there.
-extern void __carla_board_write = fn(byte* data, uint size);
+    -- llvm on a microcontroller (--larch:<chip>): the board support that Morgana puts in the program
+    -- (llvm/boards): the UART of the chip, or the console of ESP-IDF. Every fd goes there.
+    extern void __carla_board_write = fn(byte* data, uint size);
 
--- ESP32 (xtensa_lx7, an ESP-IDF app): the console of the IDF, one byte at a time
-constexpr(runa: arch == xtensa_lx7)
-{   extern int esp_rom_output_tx_one_char = fn(byte c); }
+    -- ESP32 (xtensa_lx7, an ESP-IDF app): the console of the IDF, one byte at a time
+    constexpr(runa: arch == xtensa_lx7)
+    {   extern int esp_rom_output_tx_one_char = fn(byte c); }
+
+    extern int32 ReadFile = fn(ulong file, byte* data, uint32 size, uint32* done, ulong overlapped);
+    extern void ExitProcess = fn(uint32 code);
+}
 
 void write = fn(int fd, byte* data, uint size) {
     constexpr(runa: os == Linux and arch == x86_64)
@@ -50,6 +56,13 @@ void write = fn(int fd, byte* data, uint size) {
 }
 
 int read = fn(int fd, byte* buf, uint size) {
+    -- a console or a pipe that ended gives an error, which is the end too
+    constexpr(runa: os == Windows) {
+        let done := 0 as uint32;
+        ReadFile(GetStdHandle(-10 - fd), buf, size as uint32, &done, 0 as ulong);
+        return done as int;
+    }
+
     constexpr(runa: os == Linux and arch == x86_64)
     {   return syscall! 0x0(fd, buf, size); }
 

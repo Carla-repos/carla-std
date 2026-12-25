@@ -1,0 +1,329 @@
+-- The methods of the integers. All of them have the same ones, whatever their size:
+--
+--   order     min  max  clamp  compare  equals  abs_diff  lowest  highest
+--   math      pow  gcd  lcm  sqrt  log2  log10  div_ceil  is_even  is_odd
+--   bits      count_ones  leading_zeros  trailing_zeros  rotate_left  rotate_right  swap_bytes
+--             reverse_bits  bit  set_bit  clear_bit  flip_bit  size_bits
+--   overflow  add_checked  sub_checked  mul_checked  (|value, ok|)
+--             add_capped   sub_capped  (stop at the lowest or the highest)
+--   text      to_hex  to_binary  to_base  digits
+--   other     hash
+--
+-- The ones with a sign also have `abs`, `sign`, `is_negative` and `unsigned_abs`; the ones without it
+-- have `is_power_of_two` and `next_power_of_two`. `char`, `byte` and `uint8` have the ones of a
+-- character (`is_digit`, `is_letter`, `upper`, ...). `math` has the floats.
+
+@outside {
+    ..@import("concepts");
+    ..@import("strings");
+}
+
+-- ------------------------------------------------------------------- shared by every size
+
+int bits_ones = fn(uint64 v) {
+    let x := v - .(.(v >> 1) & 0x5555555555555555);
+    x = .(x & 0x3333333333333333) + .(.(x >> 2) & 0x3333333333333333);
+    x = .(x + .(x >> 4)) & 0x0F0F0F0F0F0F0F0F;
+    .(x * 0x0101010101010101 >> 56) as int
+}
+
+-- The position of the highest bit that is on; -1 for 0.
+int bits_top = fn(uint64 v) {
+    let x := v | .(v >> 1);
+    x = x | .(x >> 2);
+    x = x | .(x >> 4);
+    x = x | .(x >> 8);
+    x = x | .(x >> 16);
+    x = x | .(x >> 32);
+    bits_ones(x) - 1
+}
+
+-- How many zeros there are under the lowest bit that is on; 64 for 0.
+int bits_low = fn(uint64 v) { bits_ones(.(v & .(0 as uint64 - v)) - 1) }
+
+uint64 bits_mix = fn(uint64 v) {
+    let mul_a := 0x9E3779B97F4A7C15 as uint64;
+    let mul_b := 0xBF58476D1CE4E5B9 as uint64;
+    let x := v + mul_a;
+    x = .(x ^ .(x >> 30)) * mul_b;
+    x = .(x ^ .(x >> 27)) * mul_a;
+    x ^ .(x >> 31)
+}
+
+uint64 bits_sqrt = fn(uint64 v) {
+    if v < 2 : return v;
+    -- from above, so each step only goes down
+    let x := 1 as uint64 << .(.(bits_top(v) / 2 + 1) as uint64);
+    while true {
+        let y := .(x + v / x) >> 1;
+        if y >= x : return x;
+        x = y;
+    }
+    return x;
+}
+
+uint64 bits_gcd = fn(uint64 a, uint64 b) {
+    let x := a;
+    let y := b;
+    if x == 0 : return y;
+    if y == 0 : return x;
+    let twos := bits_low(x | y) as uint64;
+    x = x >> .(bits_low(x) as uint64);
+    while y != 0 {
+        y = y >> .(bits_low(y) as uint64);
+        if x > y { let old := x; x = y; y = old; }
+        y = y - x;
+    }
+    x << twos
+}
+
+-- Writes `v` in `base` (2 to 36), at least `width` digits, and returns how many bytes it wrote.
+ulong bits_text = fn(byte* to, uint64 v, uint64 base, ulong width) {
+    let n := 1 as ulong;
+    let left := v / base;
+    while left > 0 { n++; left = left / base; }
+    if n < width { n = width; }
+
+    let i := n;
+    left = v;
+    while i > 0 {
+        i -= 1;
+        let digit := left % base;
+        left = left / base;
+        if digit < 10 { to[i] = .(digit + 48) as byte; }
+        else { to[i] = .(digit + 87) as byte; }
+    }
+    n
+}
+
+int bits_digits = fn(uint64 v) {
+    let n := 1;
+    let left := v / 10;
+    while left > 0 { n++; left = left / 10; }
+    n
+}
+
+-- ------------------------------------------------------------------------- every integer
+
+-- `$t` with its unsigned twin `$u`
+@for |t, u| in (
+    |int, uint|,      |int8, uint8|,     |int16, uint16|,  |int32, uint32|, |int64, uint64|,
+    |byte, uint8|,    |ibyte, uint8|,    |short, uint16|,  |ishort, uint16|,
+    |word, uint32|,   |iword, uint32|,   |long, uint64|,   |ilong, uint64|,
+    |uint, uint|,     |uint8, uint8|,    |uint16, uint16|, |uint32, uint32|, |uint64, uint64|,
+    |ubyte, ubyte|,   |char, char|,      |ushort, ushort|, |uword, uword|,   |ulong, ulong|
+) { extend $t {
+    int size_bits = fn() { .(@sizeof($t) as int) * 8 }
+
+    $t min = fn(self, $t other) { if self.* < other { return self.*; } other }
+    $t max = fn(self, $t other) { if self.* > other { return self.*; } other }
+    $t clamp = fn(self, $t low, $t high) {
+        if self.* < low : return low;
+        if self.* > high : return high;
+        return self.*;
+    }
+    bool equals = fn(self, $t other) { self.* == other }
+    int compare = fn(self, $t other) { .(self.* > other) as int - .(self.* < other) as int }
+    $u abs_diff = fn(self, $t other) {
+        if self.* > other : return .(self.* as $u) - .(other as $u);
+        return .(other as $u) - .(self.* as $u);
+    }
+
+    $t pow = fn(self, int exponent) {
+        let base := self.*;
+        let left := exponent;
+        let out := 1 as $t;
+        while left > 0 {
+            if left & 1 == 1 { out = out * base; }
+            base = base * base;
+            left = left >> 1;
+        }
+        out
+    }
+    $t lcm = fn(self, $t other) {
+        if self.* == 0 || other == 0 : return 0 as $t;
+        let out := self.* / self.*.gcd(other) * other;
+        if out < 0 as $t : return 0 as $t - out;
+        return out;
+    }
+    $t div_ceil = fn(self, $t other) {
+        let out := self.* / other;
+        if self.* % other != 0 && .(self.* < 0 as $t) == .(other < 0 as $t) : return out + 1;
+        return out;
+    }
+    bool is_even = fn(self) { self.* & 1 == 0 }
+    bool is_odd  = fn(self) { self.* & 1 == 1 }
+    bool is_zero = fn(self) { self.* == 0 }
+
+    int count_ones     = fn(self) { bits_ones(self.* as $u as uint64) }
+    int count_zeros    = fn(self) { $t.size_bits() - bits_ones(self.* as $u as uint64) }
+    int leading_zeros  = fn(self) { $t.size_bits() - 1 - bits_top(self.* as $u as uint64) }
+    int trailing_zeros = fn(self) {
+        if self.* == 0 : return $t.size_bits();
+        return bits_low(self.* as $u as uint64);
+    }
+    $t rotate_left = fn(self, int by) {
+        let size := $t.size_bits();
+        let n := by & .(size - 1);
+        if n == 0 : return self.*;
+        let v := self.* as $u;
+        return .(.(v << .(n as $u)) | .(v >> .(.(size - n) as $u))) as $t;
+    }
+    $t rotate_right = fn(self, int by) { self.*.rotate_left($t.size_bits() - .(by & .($t.size_bits() - 1))) }
+    $t swap_bytes = fn(self) {
+        let v := self.* as $u as uint64;
+        let out := 0 as uint64;
+        let n := @sizeof($t) as int;
+        while n > 0 { out = .(out << 8) | .(v & 255); v = v >> 8; n -= 1; }
+        out as $t
+    }
+    $t reverse_bits = fn(self) {
+        let v := self.* as $u as uint64;
+        let out := 0 as uint64;
+        let n := $t.size_bits();
+        while n > 0 { out = .(out << 1) | .(v & 1); v = v >> 1; n -= 1; }
+        out as $t
+    }
+    bool bit    = fn(self, int at) { .(self.* >> .(at as $t)) & 1 == 1 }
+    $t set_bit   = fn(self, int at) { self.* | .(1 as $t << .(at as $t)) }
+    $t clear_bit = fn(self, int at) { let on := 1 as $t << .(at as $t); .(self.* | on) ^ on }
+    $t flip_bit  = fn(self, int at) { self.* ^ .(1 as $t << .(at as $t)) }
+
+    uint64 hash = fn(self) { bits_mix(self.* as uint64) }
+
+    -- |value, did it fit|
+    |$t, bool| add_checked = fn(self, $t other) {
+        let out := self.* + other;
+        out, .(out >= self.*) == .(other >= 0 as $t)
+    }
+    |$t, bool| sub_checked = fn(self, $t other) {
+        let out := self.* - other;
+        out, .(out <= self.*) == .(other >= 0 as $t)
+    }
+    |$t, bool| mul_checked = fn(self, $t other) {
+        if self.* == 0 || other == 0 : return 0 as $t, true;
+        let out := self.* * other;
+        -- the lowest one times -1 also comes back the same
+        if .(self.* < 0 as $t) != .(other < 0 as $t) && out > 0 as $t : return out, false;
+        if .(self.* < 0 as $t) == .(other < 0 as $t) && out < 0 as $t : return out, false;
+        out, out / other == self.*
+    }
+
+    heap_string to_base = fn(self, int base) {
+        let text := alloc(68);
+        let n := 0 as ulong;
+        let v := self.* as uint64;
+        if self.* < 0 as $t { text[0] = 45; n = 1 as ulong; v = 0 as uint64 - v; }
+        n += bits_text(text + n, v, base as uint64, 1 as ulong);
+        text[n] = 0;
+        string.init_heap(n, text)
+    }
+    -- The bits as they are, with all the digits of the type.
+    heap_string to_hex = fn(self) {
+        let text := alloc(68);
+        let n := bits_text(text, self.* as $u as uint64, 16 as uint64, .(@sizeof($t) as ulong) * 2);
+        text[n] = 0;
+        string.init_heap(n, text)
+    }
+    heap_string to_binary = fn(self) {
+        let text := alloc(68);
+        let n := bits_text(text, self.* as $u as uint64, 2 as uint64, .(@sizeof($t) as ulong) * 8);
+        text[n] = 0;
+        string.init_heap(n, text)
+    }
+} }
+
+-- The ones with a sign
+@for |t, u| in (
+    |int, uint|,    |int8, uint8|,  |int16, uint16|, |int32, uint32|, |int64, uint64|,
+    |byte, uint8|,  |ibyte, uint8|, |short, uint16|, |ishort, uint16|,
+    |word, uint32|, |iword, uint32|, |long, uint64|, |ilong, uint64|
+) { extend $t {
+    $t highest = fn() { let zero := 0 as $u; .(.(zero - 1) >> 1) as $t }
+    $t lowest  = fn() { 0 as $t - $t.highest() - 1 }
+
+    -- The lowest one has no positive: it comes back as it is. `unsigned_abs` always fits.
+    $t abs = fn(self) { if self.* < 0 { return 0 as $t - self.*; } self.* }
+    $u unsigned_abs = fn(self) { if self.* < 0 { return 0 as $u - .(self.* as $u); } self.* as $u }
+    int sign = fn(self) { .(self.* > 0) as int - .(self.* < 0) as int }
+    bool is_negative = fn(self) { self.* < 0 }
+    bool is_positive = fn(self) { self.* > 0 }
+
+    $t gcd   = fn(self, $t other) { bits_gcd(self.*.unsigned_abs() as uint64, other.unsigned_abs() as uint64) as $t }
+    int digits = fn(self) { bits_digits(self.*.unsigned_abs() as uint64) }
+    -- 0 when there is none: of a negative, or the logarithms of 0
+    $t sqrt    = fn(self) { if self.* <= 0 { return 0 as $t; } bits_sqrt(self.* as uint64) as $t }
+    int log2  = fn(self) { if self.* <= 0 { return 0; } bits_top(self.* as uint64) }
+    int log10 = fn(self) { if self.* <= 0 { return 0; } bits_digits(self.* as uint64) - 1 }
+
+    $t add_capped = fn(self, $t other) {
+        let out := self.* + other;
+        if other >= 0 && out < self.* : return $t.highest();
+        if other < 0 && out > self.* : return $t.lowest();
+        return out;
+    }
+    $t sub_capped = fn(self, $t other) {
+        let out := self.* - other;
+        if other >= 0 && out > self.* : return $t.lowest();
+        if other < 0 && out < self.* : return $t.highest();
+        return out;
+    }
+} }
+
+-- The ones without it
+@for t in (uint, uint8, uint16, uint32, uint64, ubyte, char, ushort, uword, ulong) { extend $t {
+    $t highest = fn() { let zero := 0 as $t; zero - 1 }
+    $t lowest  = fn() { 0 as $t }
+
+    $t gcd      = fn(self, $t other) { bits_gcd(self.* as uint64, other as uint64) as $t }
+    int digits = fn(self) { bits_digits(self.* as uint64) }
+    $t sqrt     = fn(self) { bits_sqrt(self.* as uint64) as $t }
+    int log2   = fn(self) { if self.* == 0 { return 0; } bits_top(self.* as uint64) }
+    int log10  = fn(self) { bits_digits(self.* as uint64) - 1 }
+
+    bool is_power_of_two = fn(self) { self.* != 0 && self.* & .(self.* - 1) == 0 }
+    -- The first one that is not below it; 0 if it doesn't fit.
+    $t next_power_of_two = fn(self) {
+        if self.* < 2 : return 1 as $t;
+        let at := bits_top(.(self.* - 1) as uint64) + 1;
+        if at >= $t.size_bits() : return 0 as $t;
+        return 1 as $t << .(at as $t);
+    }
+
+    $t add_capped = fn(self, $t other) {
+        let out := self.* + other;
+        if out < self.* : return $t.highest();
+        return out;
+    }
+    $t sub_capped = fn(self, $t other) { if other > self.* { return 0 as $t; } self.* - other }
+} }
+
+extend bool {
+    bool equals = fn(self, bool other) { self.* == other }
+    int compare = fn(self, bool other) { .(self.* as int) - .(other as int) }
+    uint64 hash = fn(self) { bits_mix(self.* as uint64) }
+}
+
+-- ------------------------------------------------------------------------- the characters
+
+@define CHARACTER(T) { extend T {
+    bool is_digit  = fn(self) { .(self.* as uint8) - 48 < 10 }
+    bool is_upper  = fn(self) { .(self.* as uint8) - 65 < 26 }
+    bool is_lower  = fn(self) { .(self.* as uint8) - 97 < 26 }
+    bool is_letter = fn(self) { .(.(self.* as uint8) | 32) - 97 < 26 }
+    bool is_alnum  = fn(self) { self.*.is_letter() || self.*.is_digit() }
+    bool is_hex    = fn(self) { self.*.is_digit() || .(.(self.* as uint8) | 32) - 97 < 6 }
+    bool is_ascii  = fn(self) { self.* as uint8 < 128 }
+    bool is_print  = fn(self) { .(self.* as uint8) - 32 < 95 }
+    bool is_punct  = fn(self) { .(self.* as uint8) - 33 < 94 && !self.*.is_alnum() }
+    T upper = fn(self) { if self.*.is_lower() { return self.* - 32; } self.* }
+    T lower = fn(self) { if self.*.is_upper() { return self.* + 32; } self.* }
+    -- What a digit of any base up to 36 is worth; -1 when it isn't one.
+    int digit_value = fn(self) {
+        if self.*.is_digit() : return self.* as int - 48;
+        if self.*.is_letter() : return .(.(self.* as uint8) | 32) as int - 87;
+        return -1;
+    }
+} }
+
+@for t in (byte, char, uint8) { CHARACTER($t) }

@@ -189,7 +189,7 @@ extend T { R to64 = fn(self) -> .(.(self as uint) as P*).* as R; }
            uint32, uword, ulong) { TO64_UNSIGNED($t) }
 
 TO64(int64,  int64, long)
-TO64(uint64, int64, long)
+TO64(uint64, uint64, uint64)
 TO64(long,   int64, long)
 
 @define PRINT_METHOD {

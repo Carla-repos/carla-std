@@ -1,0 +1,1044 @@
+-- Mathematics of the floats, without the C library: the same results in every system. They are methods
+-- of `float32` / `float` and `float64` / `double`:
+--
+--   abs  sign  floor  ceil  round  trunc  fract  min  max  clamp  lerp  is_nan  is_infinite
+--   sqrt  cbrt  root(n)  hypot  exp  exp2  ln  log2  log10  pow  powi
+--   sin  cos  tan  asin  acos  atan  atan2  sinh  cosh  tanh  to_degrees  to_radians
+--
+-- and of the texts, `to_float`: |value, ok|.
+--
+-- Besides them, the usual formulas:
+--
+--   square(x, n)                       the root of any degree, as `x.root(n)`
+--   bhaskara(a, b, c)                  |x1, x2, count|       cubic(a, b, c, d)  |x1, x2, x3, count|
+--   bhaskara_complex(a, b, c)          |real, imaginary|     linear(a, b)       |x, ok|
+--   thales(a, b, c)                    the d of a / b = c / d (the rule of three)
+--   hypotenuse  leg  heron  law_of_cosines  angle_between  law_of_sines  distance  slope
+--   factorial  arrangements  combinations  fibonacci  is_prime  ap_term  ap_sum  gp_term  gp_sum
+--   sum  mean  variance  deviation     of `float64*, count`
+--   derivative_at  integral_of  zero_of                    of a `void f = fn(float64 x, float64* y)`
+--   poly      init  add  sub  mul  div  value  derivative  integral  scaled  power  roots
+--             (`mul_pol(a, b)` and `div_pol(a, b)` are the same as the methods)
+--   matrix    init  identity  add  sub  mul  scaled  transposed  det  inverse  solve
+--
+-- The errors are of the last bit or two (`pow`: a few more). The angles are in radians, and past a
+-- million turns `sin` and the others lose digits.
+
+@outside {
+    ..@import("text");
+    ..@import("json_read");
+    ..@import("mem");
+}
+
+our const PI  := 3.141592653589793238;
+our const TAU := 6.283185307179586477;
+our const E   := 2.718281828459045235;
+
+uint64 math_bits = fn(float64 x) { let v := x; let at := &v as uint64*; at.* }
+float64 math_from = fn(uint64 bits) { let v := bits; let at := &v as float64*; at.* }
+
+-- 2^n, for an n that a float can have
+float64 math_two = fn(int n) { math_from(.(.(n + 1023) as uint64) << 52) }
+float64 math_scale = fn(float64 x, int n) {
+    if n > 1023 : return x * math_two(1023) * math_two(n - 1023);
+    if n < -1022 : return x * math_two(n + 54 + 1022 - 1022) * math_two(-54);
+    return x * math_two(n);
+}
+
+float64 math_trunc = fn(float64 x) {
+    let e := .(math_bits(x) >> 52 & 0x7FF) as int - 1023;
+    if e >= 52 : return x;                      -- it has no fraction (or it isn't a number)
+    let mask := 0x8000000000000000 as uint64;
+    if e >= 0 { mask = !.(.(1 as uint64 << .(.(52 - e) as uint64)) - 1); }
+    return math_from(math_bits(x) & mask);
+}
+float64 math_floor = fn(float64 x) { let t := math_trunc(x); if t > x { return t - 1.0; } return t; }
+float64 math_ceil = fn(float64 x) { let t := math_trunc(x); if t < x { return t + 1.0; } return t; }
+-- The halves go away from zero.
+float64 math_round = fn(float64 x) {
+    let t := math_trunc(x);
+    let rest := x - t;
+    if rest >= 0.5 : return t + 1.0;
+    if rest <= -0.5 : return t - 1.0;
+    return t;
+}
+
+float64 math_sqrt = fn(float64 x) {
+    if !.(x > 0.0) { if x == 0.0 { return x; } return .(x - x) / .(x - x); }
+    let bits := math_bits(x);
+    if bits >= 0x7FF0000000000000 as uint64 : return x;
+    if bits < 0x0010000000000000 as uint64 : return math_sqrt(x * 18014398509481984.0) * 0.000000007450580596923828125;
+    -- 1 / sqrt(x), from the famous guess on, and then the root with what is missing
+    let r := math_from(0x5FE6EB50C7B537A9 as uint64 - .(bits >> 1));
+    let h := x * 0.5;
+    r = r * .(1.5 - h * r * r);
+    r = r * .(1.5 - h * r * r);
+    r = r * .(1.5 - h * r * r);
+    r = r * .(1.5 - h * r * r);
+    let s := x * r;
+    -- x - s * s, exactly: s in two halves of 26 bits
+    let a := math_from(math_bits(s) & 0xFFFFFFFFF8000000 as uint64);
+    let b := s - a;
+    return s + .(x - a * a - 2.0 * a * b - b * b) * .(r * 0.5);
+}
+
+float64 math_exp = fn(float64 x) { math_exp_two(x, 0.0) }
+-- e^(x + more), for a small `more`
+float64 math_exp_two = fn(float64 x, float64 more) {
+    if x != x : return x;
+    if x > 709.79 : return math_from(0x7FF0000000000000 as uint64);
+    if x < -745.2 : return 0.0;
+    let k := math_round(x * 1.44269504088896338700);
+    let high := x - k * 6.93147180369123816490e-01;
+    let low := k * 1.90821492927058770002e-10 - more;
+    let r := high - low;
+    let t := r * r;
+    let c := r - t * .(1.66666666666666019037e-01 + t * .(-2.77777777770155933842e-03 + t * .(6.61375632143793436117e-05
+        + t * .(-1.65339022054652515390e-06 + t * 4.13813679705723846039e-08))));
+    let y := 1.0 - .(.(low - r * c / .(2.0 - c)) - high);
+    return math_scale(y, k as int);
+}
+
+-- The logarithm in two parts: the second one has the digits that don't fit in the first.
+|float64, float64| math_ln_two = fn(float64 x) {
+    let v := x;
+    let k := 0;
+    if math_bits(v) < 0x0010000000000000 as uint64 { v = v * 18014398509481984.0; k = -54; }
+    let bits := math_bits(v);
+    k += .(bits >> 52) as int - 1023;
+    let m := math_from(.(bits & 0x000FFFFFFFFFFFFF as uint64) | 0x3FF0000000000000 as uint64);
+    if m > 1.4142135623730951 { m = m * 0.5; k++; }
+    let f := m - 1.0;
+    let s := f / .(2.0 + f);
+    let z := s * s;
+    let w := z * z;
+    let r := w * .(3.999999999940941908e-01 + w * .(2.222219843214978396e-01 + w * 1.531383769920937332e-01))
+        + z * .(6.666666666666735130e-01 + w * .(2.857142874366239149e-01 + w * .(1.818357216161805012e-01 + w * 1.479819860511658591e-01)));
+
+    -- f * f / 2, exactly in two parts
+    let a := math_from(math_bits(f) & 0xFFFFFFFFF8000000 as uint64);
+    let b := f - a;
+    let square := f * f;
+    let missing := b * b - .(.(square - a * a) - 2.0 * a * b);
+    let half_f := 0.5 * square;
+
+    let n := k as float64;
+    let one := n * 6.93147180369123816490e-01;
+    -- one + f - half_f, keeping what each sum loses
+    let s1 := one + f;
+    let lost := f - .(s1 - one);
+    if math_abs(f) > math_abs(one) { lost = one - .(s1 - f); }
+    let s2 := s1 - half_f;
+    let t := s2 - s1;
+    lost = lost + .(s1 - .(s2 - t)) - .(half_f + t);
+    let low := lost + s * .(half_f + r) + n * 1.90821492927058770002e-10 - 0.5 * missing;
+    let sum := s2 + low;
+    return sum, low - .(sum - s2);
+}
+float64 math_abs = fn(float64 x) { math_from(math_bits(x) & 0x7FFFFFFFFFFFFFFF as uint64) }
+float64 math_ln = fn(float64 x) {
+    if !.(x > 0.0) { if x == 0.0 { return -1.0 / math_abs(x); } return .(x - x) / .(x - x); }
+    if math_bits(x) >= 0x7FF0000000000000 as uint64 : return x;
+    if var y, _low := math_ln_two(x); false {}
+    return y;
+}
+
+float64 math_powi = fn(float64 x, int n) {
+    let base := x;
+    let left := n;
+    if n < 0 { left = 0 - n; }
+    let out := 1.0;
+    while left > 0 {
+        if left & 1 == 1 { out = out * base; }
+        base = base * base;
+        left = left >> 1;
+    }
+    if n < 0 : return 1.0 / out;
+    return out;
+}
+float64 math_pow = fn(float64 x, float64 y) {
+    if y == 0.0 || x == 1.0 : return 1.0;
+    if x != x || y != y : return x + y;
+    let whole := math_trunc(y) == y;
+    if whole && y > -9.0 && y < 9.0 { return math_powi(x, y as int); }
+    let size := math_abs(x);
+    let infinity := math_from(0x7FF0000000000000 as uint64);
+    if size == 0.0 || size == infinity || math_abs(y) == infinity {
+        if size == 1.0 : return 1.0;
+        let grows := .(size > 1.0) == .(y > 0.0);
+        let odd := whole && math_abs(y) < 9007199254740992.0 && math_trunc(y * 0.5) != y * 0.5;
+        let out := 0.0;
+        if grows { out = infinity; }
+        if odd && math_bits(x) >> 63 == 1 { return 0.0 - out; }
+        return out;
+    }
+    if x < 0.0 && !whole : return .(x - x) / .(x - x);
+
+    if var high, low := math_ln_two(size); false {}
+    let p := y * high;
+    if p > 800.0 { p = 800.0; low = 0.0; }
+    if p < -800.0 { p = -800.0; low = 0.0; }
+    -- what the product loses
+    let a := math_from(math_bits(y) & 0xFFFFFFFFF8000000 as uint64);
+    let b := y - a;
+    let c := math_from(math_bits(high) & 0xFFFFFFFFF8000000 as uint64);
+    let d := high - c;
+    let more := .(.(a * c - p) + a * d + b * c) + b * d + y * low;
+    if math_abs(p) >= 800.0 { more = 0.0; }
+    let out := math_exp_two(p, more);
+    if x < 0.0 && math_trunc(y * 0.5) != y * 0.5 : return 0.0 - out;
+    return out;
+}
+
+-- The angle from -pi/4 to pi/4 in two parts, and which quarter of the turn it is.
+|float64, float64, int| math_turn = fn(float64 x) {
+    if x != x || math_abs(x) == math_from(0x7FF0000000000000 as uint64) : return x - x, 0.0, 0;
+    let n := math_round(x * 6.36619772367581382433e-01);
+    let r := x - n * 1.57079632673412561417;
+    let w := n * 6.07710050650619224932e-11;
+    -- near a multiple of pi/2 the digits go away: one more piece of pi
+    if math_abs(r - w) < 0.0001 && n != 0.0 {
+        let t := r;
+        w = n * 6.07710050630396597660e-11;
+        r = t - w;
+        w = n * 2.02226624879595063154e-21 - .(.(t - r) - w);
+    }
+    let high := r - w;
+    return high, .(r - high) - w, .(math_floor(n - 4.0 * math_floor(n * 0.25))) as int;
+}
+float64 math_sin_part = fn(float64 x, float64 low) {
+    let z := x * x;
+    let v := z * x;
+    let r := 8.33333333332248946124e-03 + z * .(-1.98412698298579493134e-04 + z * .(2.75573137070700676789e-06
+        + z * .(-2.50507602534068634195e-08 + z * 1.58969099521155010221e-10)));
+    return x - .(.(z * .(0.5 * low - v * r) - low) - v * -1.66666666666666324348e-01);
+}
+float64 math_cos_part = fn(float64 x, float64 low) {
+    let z := x * x;
+    let r := z * .(4.16666666666666019037e-02 + z * .(-1.38888888888741095749e-03 + z * .(2.48015872894767294178e-05
+        + z * .(-2.75573143513906633035e-07 + z * .(2.08757232129817482790e-09 + z * -1.13596475577881948265e-11)))));
+    let h := 0.5 * z;
+    let w := 1.0 - h;
+    return w + .(.(.(1.0 - w) - h) + .(z * r - x * low));
+}
+float64 math_sin = fn(float64 x) {
+    if x == 0.0 : return x;
+    if var a, b, q := math_turn(x); false {}
+    if q == 0 : return math_sin_part(a, b);
+    if q == 1 : return math_cos_part(a, b);
+    if q == 2 : return 0.0 - math_sin_part(a, b);
+    return 0.0 - math_cos_part(a, b);
+}
+float64 math_cos = fn(float64 x) {
+    if var a, b, q := math_turn(x); false {}
+    if q == 0 : return math_cos_part(a, b);
+    if q == 1 : return 0.0 - math_sin_part(a, b);
+    if q == 2 : return 0.0 - math_cos_part(a, b);
+    return math_sin_part(a, b);
+}
+float64 math_tan = fn(float64 x) {
+    if x == 0.0 : return x;
+    if var a, b, q := math_turn(x); false {}
+    if q & 1 == 0 : return math_sin_part(a, b) / math_cos_part(a, b);
+    return 0.0 - math_cos_part(a, b) / math_sin_part(a, b);
+}
+
+float64 math_atan = fn(float64 x) {
+    if x != x || x == 0.0 : return x;
+    let v := math_abs(x);
+    let high := 0.0;
+    let low := 0.0;
+    if v > 1.0e17 { v = 0.0; high = 1.57079632679489655800; low = 6.12323399573676603587e-17; }
+    else if v >= 2.4375 { v = -1.0 / v; high = 1.57079632679489655800; low = 6.12323399573676603587e-17; }
+    else if v >= 1.1875 { v = .(v - 1.5) / .(1.0 + 1.5 * v); high = 9.82793723247329054082e-01; low = 1.39033110312309984516e-17; }
+    else if v >= 0.6875 { v = .(v - 1.0) / .(v + 1.0); high = 7.85398163397448278999e-01; low = 3.06161699786838301793e-17; }
+    else if v >= 0.4375 { v = .(2.0 * v - 1.0) / .(2.0 + v); high = 4.63647609000806093515e-01; low = 2.26987774529616870924e-17; }
+    let z := v * v;
+    let w := z * z;
+    let a := z * .(3.33333333333329318027e-01 + w * .(1.42857142725034663711e-01 + w * .(9.09088713343650656196e-02
+        + w * .(6.66107313738753120669e-02 + w * .(4.97687799461593236017e-02 + w * 1.62858201153657823623e-02)))));
+    let b := w * .(-1.99999999998764832476e-01 + w * .(-1.11111104054623557880e-01 + w * .(-7.69187620504482999495e-02
+        + w * .(-5.83357013379057348645e-02 + w * -3.65315727442169155270e-02))));
+    let out := high - .(.(v * .(a + b) - low) - v);
+    if x < 0.0 : return 0.0 - out;
+    return out;
+}
+float64 math_atan2 = fn(float64 y, float64 x) {
+    if x != x || y != y : return x + y;
+    let pi := 3.141592653589793116;
+    let back := math_bits(x) >> 63 == 1;
+    let out := 0.0;
+    if y == 0.0 { if back { out = pi; } }
+    else if x == 0.0 { out = pi * 0.5; }
+    else {
+        let infinity := math_from(0x7FF0000000000000 as uint64);
+        if math_abs(x) == infinity && math_abs(y) == infinity { out = pi * 0.25; }
+        else { out = math_atan(math_abs(y / x)); }
+        if back { out = pi - .(out - 1.2246467991473531772e-16); }
+    }
+    if math_bits(y) >> 63 == 1 : return 0.0 - out;
+    return out;
+}
+
+float64 math_cbrt = fn(float64 x) {
+    if x == 0.0 || x != x || math_abs(x) == math_from(0x7FF0000000000000 as uint64) : return x;
+    let v := math_abs(x);
+    let r := math_exp(math_ln(v) / 3.0);
+    r = r - .(r * r * r - v) / .(3.0 * r * r);
+    if x < 0.0 : return 0.0 - r;
+    return r;
+}
+float64 math_expm1 = fn(float64 x) {
+    -- near 0, e^x - 1 loses everything: the series
+    if math_abs(x) > 0.3 : return math_exp(x) - 1.0;
+    let sum := 0.0;
+    let n := 18.0;
+    while n > 1.0 { sum = .(sum + 1.0) * x / n; n = n - 1.0; }
+    return .(sum + 1.0) * x;
+}
+float64 math_sinh = fn(float64 x) {
+    if math_abs(x) > 700.0 { let h := math_exp(x * 0.5); let g := math_exp(x * -0.5); return 0.5 * h * h - 0.5 * g * g; }
+    let e := math_expm1(math_abs(x));
+    let out := 0.5 * .(e + e / .(e + 1.0));
+    if x < 0.0 : return 0.0 - out;
+    return out;
+}
+float64 math_cosh = fn(float64 x) {
+    let v := math_abs(x);
+    if v > 700.0 { let h := math_exp(v * 0.5); return 0.5 * h * h; }
+    let e := math_exp(v);
+    return 0.5 * e + 0.5 / e;
+}
+float64 math_tanh = fn(float64 x) {
+    if x != x : return x;
+    let v := math_abs(x);
+    let out := 1.0;
+    if v < 22.0 { let e := math_expm1(2.0 * v); out = e / .(e + 2.0); }
+    if x < 0.0 : return 0.0 - out;
+    return out;
+}
+
+float64 math_exp2 = fn(float64 x) {
+    let n := math_round(x);
+    if x != x || n > 2000.0 || n < -2000.0 : return math_exp(x);
+    return math_scale(math_exp(.(x - n) * 0.693147180559945309417), n as int);
+}
+float64 math_log2 = fn(float64 x) {
+    if !.(x > 0.0) || math_bits(x) >= 0x7FF0000000000000 as uint64 : return math_ln(x);
+    if var a, b := math_ln_two(x); false {}
+    let whole := math_round(a * 1.44269504088896338700);
+    -- a power of two has to be exact
+    if whole > -1022.0 && whole < 1023.0 { if x == math_two(whole as int) { return whole; } }
+    return a * 1.44269504088896338700 + .(b * 1.44269504088896338700 + a * 2.03552737409310331960e-17);
+}
+float64 math_log10 = fn(float64 x) {
+    if !.(x > 0.0) || math_bits(x) >= 0x7FF0000000000000 as uint64 : return math_ln(x);
+    if var a, b := math_ln_two(x); false {}
+    let out := a * 0.43429448190325182765 + .(b * 0.43429448190325182765 + a * 1.09831965021676510000e-17);
+    let whole := math_round(out);
+    if whole >= 0.0 && whole < 23.0 { if x == math_powi(10.0, whole as int) { return whole; } }
+    return out;
+}
+float64 math_asin = fn(float64 x) { math_atan2(x, math_sqrt(.(1.0 - x) * .(1.0 + x))) }
+float64 math_acos = fn(float64 x) { 2.0 * math_atan2(math_sqrt(1.0 - x), math_sqrt(1.0 + x)) }
+float64 math_hypot = fn(float64 x, float64 y) {
+    let a := math_abs(x);
+    let b := math_abs(y);
+    if a < b { let t := a; a = b; b = t; }
+    if b == 0.0 || a == math_from(0x7FF0000000000000 as uint64) : return a;
+    if a < 1.0e150 && b > 1.0e-150 : return math_sqrt(a * a + b * b);
+    let r := b / a;
+    return a * math_sqrt(1.0 + r * r);
+}
+
+-- The root of degree n: of a negative number only when n is odd, and 1 / root when n is negative.
+float64 math_root = fn(float64 x, int n) {
+    if n < 0 : return 1.0 / math_root(x, 0 - n);
+    if n == 1 : return x;
+    if n == 2 : return math_sqrt(x);
+    if n == 3 : return math_cbrt(x);
+    if n == 0 || x < 0.0 && n % 2 == 0 : return math_from(0x7FF8000000000000 as uint64);
+    if x == 0.0 || x != x || math_abs(x) == math_from(0x7FF0000000000000 as uint64) : return x;
+    let v := math_abs(x);
+    let r := math_exp(math_ln(v) / .(n as float64));
+    r = r - .(r - v / math_powi(r, n - 1)) / .(n as float64);
+    if x < 0.0 : return -r;
+    return r;
+}
+@for t in (float64, double, float32, float) { extend $t {
+    @for f in (abs, floor, ceil, round, trunc, sqrt, cbrt, exp, exp2, ln, log2, log10,
+               sin, cos, tan, asin, acos, atan, sinh, cosh, tanh) {
+        $t $f = fn(self) { math_$f(self.* as float64) as $t }
+    }
+    @for f in (pow, atan2, hypot) {
+        $t $f = fn(self, $t other) { math_$f(self.* as float64, other as float64) as $t }
+    }
+    $t powi = fn(self, int n) { math_powi(self.* as float64, n) as $t }
+    $t root = fn(self, int n) { math_root(self.* as float64, n) as $t }
+    $t fract = fn(self) { self.* - self.*.trunc() }
+    $t sign = fn(self) {
+        if self.* > 0.0 as $t : return 1.0 as $t;
+        if self.* < 0.0 as $t : return -1.0 as $t;
+        return self.*;
+    }
+    $t min = fn(self, $t other) { if self.* < other { return self.*; } other }
+    $t max = fn(self, $t other) { if self.* > other { return self.*; } other }
+    $t clamp = fn(self, $t low, $t high) {
+        if self.* < low : return low;
+        if self.* > high : return high;
+        return self.*;
+    }
+    -- From here (0) to `other` (1).
+    $t lerp = fn(self, $t other, $t part) { self.* + .(other - self.*) * part }
+    $t to_degrees = fn(self) { .(.(self.* as float64) * 57.29577951308232087680) as $t }
+    $t to_radians = fn(self) { .(.(self.* as float64) * 0.01745329251994329577) as $t }
+    bool is_nan = fn(self) { self.* != self.* }
+    bool is_infinite = fn(self) { math_abs(self.* as float64) == math_from(0x7FF0000000000000 as uint64) }
+    bool equals = fn(self, $t other) { self.* == other }
+    int compare = fn(self, $t other) { .(self.* > other) as int - .(self.* < other) as int }
+} }
+
+-- The float nearest to the text, in the format of JSON (`-1.5e3`). `ok` only if all of it is the number.
+|float64, bool| math_parse = fn(byte* at, ulong bytes) {
+    -- up to 15 digits and a small exponent: both are exact, so one operation is enough
+    let i := 0 as ulong;
+    let minus := false;
+    if bytes > 0 { if at[0] == 45 { minus = true; i++; } }
+    let v := 0;
+    let digits := 0;
+    let after := -1;
+    let simple := i < bytes;
+    while i < bytes && simple {
+        let c := at[i] as int;
+        if c >= 48 && c <= 57 { v = v * 10 + c - 48; digits++; if after >= 0 { after++; } }
+        else if c == 46 && after < 0 && digits > 0 { after = 0; }
+        else { simple = false; }
+        i++;
+    }
+    if simple && digits > 0 && digits < 16 && after != 0 {
+        let x := v as float64;
+        if after > 0 { x = x / math_powi(10.0, after); }
+        if minus : return -x, true;
+        return x, true;
+    }
+
+    let zero := 0 as ulong;
+    let r := .[ulong; 8] { zero, bytes, at as ulong, zero, zero, zero, zero, zero };
+    let out := 0.0;
+    json_read_float(&r as generic_ptr, &out as ulong, 8 as ulong);
+    if r[7] != 0 { dump(r[7] as byte*); }
+    return out, r[3] == 0 && r[0] == bytes;
+}
+@for t in (string, heap_string, c_strz) { extend $t {
+    |float64, bool| to_float = fn(self) { math_parse(self.*.data(), self.*.size()) }
+} }
+
+
+-- ---------------------------------------------------------------------------------------- equations
+
+float64 square = fn(float64 x, int n) { math_root(x, n) }
+float64 math_nan = fn() { math_from(0x7FF8000000000000 as uint64) }
+
+-- What x * y loses when it's rounded
+float64 math_lost = fn(float64 x, float64 y) {
+    let a := x * 134217729.0;  let xh := a - .(a - x);  let xl := x - xh;
+    let b := y * 134217729.0;  let yh := b - .(b - y);  let yl := y - yh;
+    return .(.(xh * yh - x * y) + xh * yl + xl * yh) + xl * yl;
+}
+-- b^2 - 4ac, right even when the two are almost the same
+float64 delta = fn(float64 a, float64 b, float64 c) {
+    let p := b * b;
+    let q := 4.0 * a * c;
+    let out := .(p - q) + .(math_lost(b, b) - math_lost(4.0 * a, c));
+    if out != out : return p - q;
+    return out;
+}
+
+-- ax + b = 0
+|float64, bool| linear = fn(float64 a, float64 b) {
+    if a == 0.0 : return math_nan(), false;
+    return 0.0 - b / a, true;
+}
+
+-- ax^2 + bx + c = 0: the real roots, the smallest first, and how many are different (0, 1 or 2). With
+-- one, it's in both. With a = 0 it is the equation of the first degree.
+|float64, float64, int| bhaskara = fn(float64 a, float64 b, float64 c) {
+    if a == 0.0 {
+        if b == 0.0 : return math_nan(), math_nan(), 0;
+        return 0.0 - c / b, 0.0 - c / b, 1;
+    }
+    let d := delta(a, b, c);
+    if d < 0.0 || d != d : return math_nan(), math_nan(), 0;
+    if d == 0.0 : return 0.0 - b / .(2.0 * a), 0.0 - b / .(2.0 * a), 1;
+    -- never subtracts numbers that are close: the other root comes from the product c / a
+    let q := -0.5 * .(b - math_sqrt(d));
+    if b > 0.0 { q = -0.5 * .(b + math_sqrt(d)); }
+    let x := q / a;
+    let y := c / q;
+    if x > y : return y, x, 2;
+    return x, y, 2;
+}
+-- The roots `real + imaginary i` and `real - imaginary i`, when `bhaskara` finds none.
+|float64, float64| bhaskara_complex = fn(float64 a, float64 b, float64 c) {
+    return 0.0 - b / .(2.0 * a), math_sqrt(math_abs(delta(a, b, c))) / math_abs(2.0 * a);
+}
+
+-- a / b = c / d: gives d
+float64 thales = fn(float64 a, float64 b, float64 c) { b * c / a }
+
+-- ----------------------------------------------------------------------------------------- geometry
+
+float64 hypotenuse = fn(float64 a, float64 b) { math_hypot(a, b) }
+float64 leg = fn(float64 hypotenuse, float64 other) { math_sqrt(.(hypotenuse - other) * .(hypotenuse + other)) }
+-- The area of a triangle from its sides (in Kahan's order, right for the flat ones); 0 if there's none.
+float64 heron = fn(float64 a, float64 b, float64 c) {
+    let x := a; let y := b; let z := c;
+    if x < y { let t := x; x = y; y = t; }
+    if y < z { let t := y; y = z; z = t; }
+    if x < y { let t := x; x = y; y = t; }
+    let part := .(x + .(y + z)) * .(z - .(x - y)) * .(z + .(x - y)) * .(x + .(y - z));
+    if !(part > 0.0) : return 0.0;
+    return 0.25 * math_sqrt(part);
+}
+-- The side opposite to the angle between a and b
+float64 law_of_cosines = fn(float64 a, float64 b, float64 angle) {
+    let s := math_sin(angle * 0.5);
+    return math_sqrt(.(a - b) * .(a - b) + 4.0 * a * b * s * s);
+}
+-- The angle between a and b, opposite to c
+float64 angle_between = fn(float64 a, float64 b, float64 c) {
+    let v := .(a * a + b * b - c * c) / .(2.0 * a * b);
+    if v > 1.0 { v = 1.0; }
+    if v < -1.0 { v = -1.0; }
+    return math_acos(v);
+}
+-- a / sin(angle_a) = b / sin(angle_b): gives b
+float64 law_of_sines = fn(float64 a, float64 angle_a, float64 angle_b) { a * math_sin(angle_b) / math_sin(angle_a) }
+float64 distance = fn(float64 x1, float64 y1, float64 x2, float64 y2) { math_hypot(x2 - x1, y2 - y1) }
+float64 distance = fn(float64 x1, float64 y1, float64 z1, float64 x2, float64 y2, float64 z2) {
+    math_hypot(math_hypot(x2 - x1, y2 - y1), z2 - z1)
+}
+float64 slope = fn(float64 x1, float64 y1, float64 x2, float64 y2) { .(y2 - y1) / .(x2 - x1) }
+
+-- ------------------------------------------------------------------------------ counting, sequences
+
+uint64 math_gcd = fn(uint64 a, uint64 b) {
+    let x := a; let y := b;
+    while y != 0 { let r := x % y; x = y; y = r; }
+    return x;
+}
+-- These fit up to 20!; past the 64 bits the number is wrong.
+uint64 factorial = fn(int n) { arrangements(n, n) }
+uint64 arrangements = fn(int n, int k) {
+    if k < 0 || k > n : return 0 as uint64;
+    let out := 1 as uint64;
+    let i := n - k + 1;
+    while i <= n { out = out * .(i as uint64); i++; }
+    return out;
+}
+-- Right whenever the result fits: it's divided before each product.
+uint64 combinations = fn(int n, int k) {
+    if k < 0 || k > n : return 0 as uint64;
+    let least := k;
+    if n - k < k { least = n - k; }
+    let out := 1 as uint64;
+    let i := 1;
+    while i <= least {
+        let up := .(n - least + i) as uint64;
+        let down := i as uint64;
+        let g := math_gcd(up, down);
+        out = out / .(down / g) * .(up / g);
+        i++;
+    }
+    return out;
+}
+uint64 fibonacci = fn(int n) {
+    let a := 0 as uint64; let b := 1 as uint64;
+    let i := 0;
+    while i < n { let c := a + b; a = b; b = c; i++; }
+    return a;
+}
+bool is_prime = fn(uint64 n) {
+    if n < 4 : return n > 1;
+    if n % 2 == 0 || n % 3 == 0 : return false;
+    let i := 5 as uint64;
+    while i <= n / i {
+        if n % i == 0 || n % .(i + 2) == 0 : return false;
+        i += 6;
+    }
+    return true;
+}
+-- Progressions: the first term, the step or ratio, and which term (from 1) or how many
+float64 ap_term = fn(float64 first, float64 step, int n) { first + .(.(n - 1) as float64) * step }
+float64 ap_sum = fn(float64 first, float64 step, int n) { .(first + ap_term(first, step, n)) * .(n as float64) * 0.5 }
+float64 gp_term = fn(float64 first, float64 ratio, int n) { first * math_powi(ratio, n - 1) }
+float64 gp_sum = fn(float64 first, float64 ratio, int n) {
+    if ratio == 1.0 : return first * .(n as float64);
+    return first * .(math_powi(ratio, n) - 1.0) / .(ratio - 1.0);
+}
+
+-- --------------------------------------------------------------------------------------- statistics
+
+-- Neumaier's sum: what each step loses is added at the end
+float64 sum = fn(float64* items, ulong count) {
+    let total := 0.0; let lost := 0.0;
+    let i := 0 as ulong;
+    while i < count {
+        let v := items[i];
+        let t := total + v;
+        if math_abs(total) >= math_abs(v) { lost = lost + .(.(total - t) + v); }
+        else { lost = lost + .(.(v - t) + total); }
+        total = t;
+        i++;
+    }
+    return total + lost;
+}
+float64 mean = fn(float64* items, ulong count) { sum(items, count) / .(count as float64) }
+-- Of the whole population (divided by n)
+float64 variance = fn(float64* items, ulong count) {
+    let m := mean(items, count);
+    let total := 0.0;
+    let i := 0 as ulong;
+    while i < count { let d := items[i] - m; total = total + d * d; i++; }
+    return total / .(count as float64);
+}
+float64 deviation = fn(float64* items, ulong count) { math_sqrt(variance(items, count)) }
+
+-- ----------------------------------------------------------------------------------------- calculus
+-- The function is `void f = fn(float64 x, float64* y) { y.* = x * x; }`, given as `::f`.
+
+float64 derivative_at = fn(fn_ref f, float64 x) {
+    let h := math_abs(x) * 0.0008;
+    if h < 0.0008 { h = 0.0008; }
+    let a := 0.0; let b := 0.0; let c := 0.0; let d := 0.0;
+    fn f(x + h, &a);        fn f(x - h, &b);
+    fn f(x + 2.0 * h, &c);  fn f(x - 2.0 * h, &d);
+    return .(8.0 * .(a - b) - .(c - d)) / .(12.0 * h);
+}
+-- Gauss-Legendre with 5 points in each of the `parts`
+float64 integral_of = fn(fn_ref f, float64 from, float64 to, int parts) {
+    let half_step := .(to - from) / .(2.0 * .(parts as float64));
+    let total := 0.0;
+    let i := 0;
+    while i < parts {
+        let m := from + half_step * .(2.0 * .(i as float64) + 1.0);
+        let y := 0.0;
+        fn f(m, &y);
+        total = total + 0.56888888888888888889 * y;
+        @for |at, weight| in (|0.53846931010568309104, 0.47862867049936646804|, |0.90617984593866399280, 0.23692688505618908751|) {
+            fn f(m + half_step * $at, &y);  total = total + $weight * y;
+            fn f(m - half_step * $at, &y);  total = total + $weight * y;
+        }
+        i++;
+    }
+    return total * half_step;
+}
+float64 integral_of = fn(fn_ref f, float64 from, float64 to) { integral_of(f, from, to, 64) }
+-- Where f is 0 between two points in which it has opposite signs
+|float64, bool| zero_of = fn(fn_ref f, float64 from, float64 to) {
+    let low := from; let high := to;
+    let a := 0.0; let b := 0.0; let y := 0.0;
+    fn f(low, &a);
+    fn f(high, &b);
+    if a == 0.0 : return low, true;
+    if b == 0.0 : return high, true;
+    if .(a > 0.0) == .(b > 0.0) : return math_nan(), false;
+    let i := 0;
+    while i < 1100 {
+        let m := low + .(high - low) * 0.5;
+        if m == low || m == high : return m, true;
+        fn f(m, &y);
+        if y == 0.0 : return m, true;
+        if .(y > 0.0) == .(a > 0.0) { low = m; } else { high = m; }
+        i++;
+    }
+    return low, true;
+}
+
+-- -------------------------------------------------------------------------------------- polynomials
+
+float64* math_floats = fn(ulong count) { alloc(count * 8 + 8) as float64* }
+
+-- The value in x (Horner), of n coefficients, the one of the highest power first
+float64 math_horner = fn(float64* c, ulong n, float64 x) {
+    let out := 0.0;
+    let i := 0 as ulong;
+    while i < n { out = out * x + c[i]; i++; }
+    return out;
+}
+-- As math_horner, but 0 when it can't be told from 0
+float64 math_horner_zero = fn(float64* c, ulong n, float64 x) {
+    let out := 0.0; let size := 0.0;
+    let far := math_abs(x);
+    let i := 0 as ulong;
+    while i < n { out = out * x + c[i]; size = size * far + math_abs(c[i]); i++; }
+    if math_abs(out) <= size * 4.0e-16 * .(n as float64) : return 0.0;
+    return out;
+}
+
+-- The different real roots, from the smallest, in `out` (with room for n - 1). Between two roots of its
+-- derivative a polynomial only goes up or only goes down, so each step finds the ones of the next.
+int math_poly_roots = fn(float64* c, ulong n, float64* out) {
+    if n < 2 : return 0;
+    let reach := 0.0;
+    let i := 1 as ulong;
+    while i < n { let v := math_abs(c[i] / c[0]); if v > reach { reach = v; } i++; }
+    reach = reach + 1.0;
+    let part := math_floats(n);
+    let next := math_floats(n);
+    let found := 0;
+    let size := 2 as ulong;
+    while size <= n {
+        -- the derivative that has `size` coefficients, divided by something that doesn't matter
+        let times := n - size;
+        i = 0 as ulong;
+        while i < size {
+            let v := c[i];
+            let k := 0 as ulong;
+            while k < times { v = v * .(.(n - 1 - i - k) as float64) / .(.(times - k) as float64); k++; }
+            part[i] = v;
+            i++;
+        }
+        let count := 0;
+        let low := -reach;
+        let at_low := math_horner_zero(part, size, low);
+        let k := 0;
+        while k <= found {
+            let high := reach;
+            if k < found { high = out[k]; }
+            let at_high := math_horner_zero(part, size, high);
+            if at_low != 0.0 && at_high != 0.0 && .(at_low > 0.0) != .(at_high > 0.0) {
+                -- Newton, and the middle whenever it leaves the interval or is slow
+                let a := low; let b := high;
+                let x := a + .(b - a) * 0.5;
+                let steps := 0;
+                while steps < 200 {
+                    let y := 0.0; let d := 0.0;
+                    i = 0 as ulong;
+                    while i < size { d = d * x + y; y = y * x + part[i]; i++; }
+                    if y == 0.0 { steps = 1000; }
+                    else {
+                        if .(y > 0.0) == .(at_low > 0.0) { a = x; } else { b = x; }
+                        let to := x - y / d;
+                        if !(to > a && to < b) || steps % 8 == 7 { to = a + .(b - a) * 0.5; }
+                        if to == x || to == a && steps > 60 || to == b && steps > 60 { steps = 1000; }
+                        x = to;
+                        steps++;
+                    }
+                }
+                next[count] = x;
+                count++;
+            }
+            if at_high == 0.0 && k < found { next[count] = high; count++; }
+            low = high;
+            at_low = at_high;
+            k++;
+        }
+        k = 0;
+        while k < count { out[k] = next[k]; k++; }
+        found = count;
+        size++;
+    }
+    dump(part as byte*);
+    dump(next as byte*);
+    return found;
+}
+
+-- ax^3 + bx^2 + cx + d = 0: the different real roots, from the smallest, and how many
+|float64, float64, float64, int| cubic = fn(float64 a, float64 b, float64 c, float64 d) {
+    if a == 0.0 {
+        if var x, y, n := bhaskara(b, c, d); false {}
+        return x, y, math_nan(), n;
+    }
+    let from := .[float64; 4] { a, b, c, d };
+    let out := .[float64; 3] { 0.0, 0.0, 0.0 };
+    let n := math_poly_roots(&from as float64*, 4 as ulong, &out as float64*);
+    if n < 2 { out[1] = math_nan(); }
+    if n < 3 { out[2] = math_nan(); }
+    return out[0], out[1], out[2], n;
+}
+
+using poly = |float64*, ulong|;             -- the coefficients, the highest power first, and how many
+
+--     let c := .[float64; 3] { 1.0, -3.0, 2.0 };            -- x^2 - 3x + 2
+--     let p := poly.init(&c as float64*, 3);
+--     if var q, rest, ok := p.div(other); ok { ... }        -- each result is freed with `deinit`
+extend poly {
+    poly init = fn(float64* from, ulong count) {
+        let skip := 0 as ulong;
+        while skip + 1 < count && from[skip] == 0.0 { skip++; }
+        let n := count - skip;
+        if count == 0 { n = 1 as ulong; }
+        let own := math_floats(n);
+        own[0] = 0.0;
+        if count > 0 { mem_copy(own as byte*, .(from + skip) as byte*, n * 8); }
+        return own, n;
+    }
+    void deinit = fn(self) { dump(self->0.* as byte*); self->1.* = 0 as ulong; }
+    int degree = fn(self) { self->1.* as int - 1 }
+    bool is_zero = fn(self) { self->1.* == 1 && self->0.*[0] == 0.0 }
+    -- The one of x^power; 0 out of the polynomial
+    float64 coefficient = fn(self, int power) {
+        let n := self->1.* as int;
+        if power < 0 || power >= n : return 0.0;
+        let c := self->0.*;
+        return c[n - 1 - power];
+    }
+    float64 value = fn(self, float64 x) { math_horner(self->0.*, self->1.*, x) }
+
+    poly combined = fn(self, poly other, float64 times) {
+        let o := &other;
+        let n := self->1.*;
+        if o->1.* > n { n = o->1.*; }
+        let out := math_floats(n);
+        let i := 0 as ulong;
+        while i < n {
+            let power := n as int - 1 - i as int;
+            out[i] = self.*.coefficient(power) + times * other.coefficient(power);
+            i++;
+        }
+        let made := poly.init(out, n);
+        dump(out as byte*);
+        return made;
+    }
+    poly add = fn(self, poly other) { self.*.combined(other, 1.0) }
+    poly sub = fn(self, poly other) { self.*.combined(other, -1.0) }
+    poly scaled = fn(self, float64 times) {
+        let out := poly.init(self->0.*, self->1.*);
+        let c := .(&out)->0.*;
+        let i := 0 as ulong;
+        while i < self->1.* { c[i] = c[i] * times; i++; }
+        if times == 0.0 { let zero := poly.init(c, self->1.*); out.deinit(); return zero; }
+        return out;
+    }
+    poly mul = fn(self, poly other) {
+        let o := &other;
+        let a := self->0.*; let b := o->0.*;
+        let na := self->1.*; let nb := o->1.*;
+        let n := na + nb - 1;
+        let out := math_floats(n);
+        let i := 0 as ulong;
+        while i < n { out[i] = 0.0; i++; }
+        i = 0 as ulong;
+        while i < na {
+            let v := a[i];
+            let to := out + i;
+            let j := 0 as ulong;
+            while j < nb { to[j] = to[j] + v * b[j]; j++; }
+            i++;
+        }
+        let made := poly.init(out, n);
+        dump(out as byte*);
+        return made;
+    }
+    -- |quotient, rest, ok|: not ok only when the other is 0 (the quotient is 0 and the rest is this one)
+    |poly, poly, bool| div = fn(self, poly other) {
+        let o := &other;
+        let b := o->0.*;
+        let na := self->1.*; let nb := o->1.*;
+        let work := poly.init(self->0.*, na);
+        let zero := 0.0;
+        if other.is_zero() || na < nb { let none := poly.init(&zero, 1 as ulong); return none, work, !other.is_zero(); }
+        let r := .(&work)->0.*;
+        let steps := na - nb + 1;
+        let i := 0 as ulong;
+        while i < steps {
+            let q := r[i] / b[0];
+            let to := r + i;
+            let j := 1 as ulong;
+            while j < nb { to[j] = to[j] - q * b[j]; j++; }
+            to[0] = q;                              -- the place of what became 0
+            i++;
+        }
+        let quotient := poly.init(r, steps);
+        let rest := poly.init(r + steps, na - steps);
+        work.deinit();
+        return quotient, rest, true;
+    }
+    poly power = fn(self, int n) {
+        let one := 1.0;
+        let out := poly.init(&one, 1 as ulong);
+        let i := 0;
+        while i < n { let more := out.mul(self.*); out.deinit(); out = more; i++; }
+        return out;
+    }
+    poly derivative = fn(self) {
+        let n := self->1.*;
+        let out := poly.init(self->0.*, n);
+        if n == 1 { let c := .(&out)->0.*; c[0] = 0.0; return out; }
+        let c := .(&out)->0.*;
+        let i := 0 as ulong;
+        while i + 1 < n { c[i] = c[i] * .(.(n - 1 - i) as float64); i++; }
+        let o := &out;
+        o->1.* = n - 1;
+        return out;
+    }
+    poly integral = fn(self, float64 constant) {
+        let n := self->1.*;
+        let from := self->0.*;
+        let c := math_floats(n + 1);
+        let i := 0 as ulong;
+        while i < n { c[i] = from[i] / .(.(n - i) as float64); i++; }
+        c[n] = constant;
+        let made := poly.init(c, n + 1);
+        dump(c as byte*);
+        return made;
+    }
+    -- The different real roots, from the smallest, in `out` (with room for `degree`), and how many.
+    int roots = fn(self, float64* out) { math_poly_roots(self->0.*, self->1.*, out) }
+}
+poly mul_pol = fn(poly a, poly b) { a.mul(b) }
+|poly, poly, bool| div_pol = fn(poly a, poly b) { a.div(b) }
+
+-- ----------------------------------------------------------------------------------------- matrices
+
+using matrix = |float64*, ulong, ulong|;    -- the items, line by line, the lines and the columns
+
+extend matrix {
+    -- With zeros
+    matrix init = fn(ulong lines, ulong columns) {
+        let own := math_floats(lines * columns);
+        let i := 0 as ulong;
+        while i < lines * columns { own[i] = 0.0; i++; }
+        return own, lines, columns;
+    }
+    matrix init = fn(float64* from, ulong lines, ulong columns) {
+        let own := math_floats(lines * columns);
+        mem_copy(own as byte*, from as byte*, lines * columns * 8);
+        return own, lines, columns;
+    }
+    matrix identity = fn(ulong n) {
+        let out := matrix.init(n, n);
+        let i := 0 as ulong;
+        while i < n { out.set(i, i, 1.0); i++; }
+        return out;
+    }
+    void deinit = fn(self) { dump(self->0.* as byte*); self->1.* = 0 as ulong; self->2.* = 0 as ulong; }
+    ulong lines = fn(self) { self->1.* }
+    ulong columns = fn(self) { self->2.* }
+    float64 at = fn(self, ulong line, ulong column) { let c := self->0.*; c[line * self->2.* + column] }
+    void set = fn(self, ulong line, ulong column, float64 v) { let c := self->0.*; c[line * self->2.* + column] = v; }
+
+    -- The two have to be of the same size
+    @for |f, times| in (|add, 1.0|, |sub, -1.0|) {
+        matrix $f = fn(self, matrix other) {
+            let o := &other;
+            let out := matrix.init(self->0.*, self->1.*, self->2.*);
+            let c := .(&out)->0.*;
+            let b := o->0.*;
+            let i := 0 as ulong;
+            while i < self->1.* * self->2.* { c[i] = c[i] + $times * b[i]; i++; }
+            return out;
+        }
+    }
+    matrix scaled = fn(self, float64 times) {
+        let out := matrix.init(self->0.*, self->1.*, self->2.*);
+        let c := .(&out)->0.*;
+        let i := 0 as ulong;
+        while i < self->1.* * self->2.* { c[i] = c[i] * times; i++; }
+        return out;
+    }
+    -- The columns of this one have to be as many as the lines of the other
+    matrix mul = fn(self, matrix other) {
+        let o := &other;
+        let n := self->1.*; let m := self->2.*; let w := o->2.*;
+        let out := matrix.init(n, w);
+        let i := 0 as ulong;
+        while i < n {
+            let from := self->0.* + i * m;
+            let to := .(&out)->0.* + i * w;
+            let k := 0 as ulong;
+            while k < m {                           -- line by line: the memory is read in order
+                let v := from[k];
+                let line := o->0.* + k * w;
+                let j := 0 as ulong;
+                while j < w { to[j] = to[j] + v * line[j]; j++; }
+                k++;
+            }
+            i++;
+        }
+        return out;
+    }
+    matrix transposed = fn(self) {
+        let out := matrix.init(self->2.*, self->1.*);
+        let i := 0 as ulong;
+        while i < self->1.* {
+            let j := 0 as ulong;
+            while j < self->2.* { out.set(j, i, self.*.at(i, j)); j++; }
+            i++;
+        }
+        return out;
+    }
+    -- Gauss, with the biggest pivot: makes this one triangular, does the same to the `w` columns of
+    -- `with`, and gives the determinant.
+    float64 eliminate = fn(self, float64* with, ulong w) {
+        let n := self->1.*;
+        let a := self->0.*;
+        let det := 1.0;
+        let k := 0 as ulong;
+        while k < n {
+            let best := k;
+            let i := k + 1;
+            while i < n { if math_abs(a[i * n + k]) > math_abs(a[best * n + k]) { best = i; } i++; }
+            if a[best * n + k] == 0.0 : return 0.0;
+            if best != k {
+                let j := 0 as ulong;
+                while j < n { let t := a[k * n + j]; a[k * n + j] = a[best * n + j]; a[best * n + j] = t; j++; }
+                j = 0 as ulong;
+                while j < w { let t := with[k * w + j]; with[k * w + j] = with[best * w + j]; with[best * w + j] = t; j++; }
+                det = -det;
+            }
+            let pivot := a[k * n + k];
+            det = det * pivot;
+            i = k + 1;
+            while i < n {
+                let times := a[i * n + k] / pivot;
+                if times != 0.0 {
+                    let j := k;
+                    while j < n { a[i * n + j] = a[i * n + j] - times * a[k * n + j]; j++; }
+                    j = 0 as ulong;
+                    while j < w { with[i * w + j] = with[i * w + j] - times * with[k * w + j]; j++; }
+                }
+                i++;
+            }
+            k++;
+        }
+        return det;
+    }
+    float64 det = fn(self) {
+        if self->1.* != self->2.* : return math_nan();
+        let work := matrix.init(self->0.*, self->1.*, self->2.*);
+        let nothing := 0.0;
+        let out := work.eliminate(&nothing, 0 as ulong);
+        work.deinit();
+        return out;
+    }
+    -- This * X = B, for the `w` columns of B, that become X. False if there isn't a single solution.
+    bool solve = fn(self, float64* b, ulong w) {
+        let n := self->1.*;
+        if n != self->2.* : return false;
+        let work := matrix.init(self->0.*, n, n);
+        let good := work.eliminate(b, w) != 0.0;
+        let a := .(&work)->0.*;
+        let k := n;
+        while good && k > 0 {
+            k -= 1;
+            let j := 0 as ulong;
+            while j < w {
+                let v := b[k * w + j];
+                let i := k + 1;
+                while i < n { v = v - a[k * n + i] * b[i * w + j]; i++; }
+                b[k * w + j] = v / a[k * n + k];
+                j++;
+            }
+        }
+        work.deinit();
+        return good;
+    }
+    bool solve = fn(self, float64* b) { self.*.solve(b, 1 as ulong) }
+    |matrix, bool| inverse = fn(self) {
+        let out := matrix.identity(self->1.*);
+        let ok := self.*.solve(.(&out)->0.*, self->1.*);
+        return out, ok;
+    }
+}

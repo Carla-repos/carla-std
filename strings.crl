@@ -5,10 +5,9 @@ using heap_string = string;
 
 extend byte {
     bool is_space = fn(self) {
-        switch self.* as int {
-            case 10, 13, 32: return true;
-            default: return false;
-        }
+        -- tab, line feed, vertical tab, form feed, carriage return and space
+        let c := self.* as uint8;
+        c == 32 || c - 9 < 5
     }
 }
 

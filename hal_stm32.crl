@@ -1,0 +1,197 @@
+-- The chip of `hal` for the STM32F103 (the "blue pill"; llvm with --larch:stm32f103): see hal.crl.
+-- Pins: PA0..PA15 are 0..15, PB0..PB15 16..31, PC0..PC15 32..47. PWM: PA0..PA3, PA6..PA11, PB0, PB1,
+-- PB6..PB9, at 1 kHz. Analog: PA0..PA7, PB0, PB1.
+-- `hal_start` puts the chip at 72 MHz, or at 64 without its crystal (it wakes up at 8).
+
+constexpr(runa: arch == llvm and chip == "stm32f103") {
+    extern uint32 __carla_board_clock = fn();
+    extern uint32 __carla_board_millis = fn();
+    extern uint32 __carla_board_micros = fn();
+
+    our const LED        := 45;                     -- PC13, on with `low`
+    our const ANALOG_MAX := 4095;
+    our const SDA        := 23;                     -- PB7
+    our const SCL        := 22;                     -- PB6
+
+    -- The 4 bits of a pin in CRL / CRH
+    void stm_mode = fn(int pin, int mode) {
+        let bit := pin & 15;
+        let at := .(bit & 7) * 4;
+        let port := pin >> 4;
+        reg[mem, 0x40021018, 32] = .(reg[mem, 0x40021018, 32] as int | 1 | 4 << port) as int32;     -- the clocks of the port and AFIO
+        @for |p, low, high| in (|0, 0x40010800, 0x40010804|, |1, 0x40010C00, 0x40010C04|, |2, 0x40011000, 0x40011004|) {
+            if port == $p {
+                if bit < 8 { reg[mem, $low, 32] = .(reg[mem, $low, 32] as int & !.(15 << at) | mode << at) as int32; }
+                else { reg[mem, $high, 32] = .(reg[mem, $high, 32] as int & !.(15 << at) | mode << at) as int32; }
+            }
+        }
+    }
+    -- For the objects: the port (0, 1, 2) and the bit, found only once
+    int pin_where = fn(int pin) { pin >> 4 }
+    int pin_bit   = fn(int pin) { 1 << .(pin & 15) }
+    @for |f, a, b, c| in (|fast_high, 0x40010810, 0x40010C10, 0x40011010|, |fast_low, 0x40010814, 0x40010C14, 0x40011014|) {
+        void $f = fn(int where, int bit) {
+            if where == 0 { reg[mem, $a, 32] = bit as int32; }
+            else { if where == 1 { reg[mem, $b, 32] = bit as int32; } else { reg[mem, $c, 32] = bit as int32; } }
+        }
+    }
+    @for |f, a, b, c| in (|fast_read, 0x40010808, 0x40010C08, 0x40011008|, |stm_told, 0x4001080C, 0x40010C0C, 0x4001100C|) {
+        bool $f = fn(int where, int bit) {
+            if where == 0 : return .(reg[mem, $a, 32] as int & bit) != 0;
+            if where == 1 : return .(reg[mem, $b, 32] as int & bit) != 0;
+            return .(reg[mem, $c, 32] as int & bit) != 0;
+        }
+    }
+    void fast_toggle = fn(int where, int bit) { if stm_told(where, bit) { fast_low(where, bit); } else { fast_high(where, bit); } }
+
+    @for f in (high, low, toggle) { void pin_$f = fn(int pin) { fast_$f(pin_where(pin), pin_bit(pin)); } }
+    bool pin_read     = fn(int pin) { fast_read(pin_where(pin), pin_bit(pin)) }
+    void pin_write    = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
+    void pin_output   = fn(int pin) { stm_mode(pin, 3); }                       -- up to 50 MHz
+    void pin_input    = fn(int pin) { stm_mode(pin, 4); }
+    void pin_input_pullup = fn(int pin) { pin_high(pin); stm_mode(pin, 8); }
+
+    -- Open drain: the wire needs its resistor to 3.3 V
+    void wire_start = fn(int pin) { pin_high(pin); stm_mode(pin, 7); }
+    void wire_low   = fn(int pin) { pin_low(pin); }
+    void wire_high  = fn(int pin) { pin_high(pin); }
+
+    -- Time
+    void hal_start  = fn() {
+        let _hz := __carla_board_clock();
+        reg[mem, 0x40021018, 32, 0..=0] = 0b1;
+        reg[mem, 0x40010004, 32] = 0x2000000;       -- PB3, PB4 and PA15 wake up as JTAG: pins (SWD stays)
+    }
+    uint32 micros   = fn() { __carla_board_micros() }
+    uint32 millis   = fn() { __carla_board_millis() }
+    void delay_us   = fn(int us) { if us > 0 { let from := micros(); while micros() - from < us as uint32 {} } }
+    void delay_ms   = fn(uint32 ms) { let left := ms; while left > 0 { delay_us(1000); left -= 1; } }
+
+    -- Serial: the USART1, PA9 sends and PA10 receives
+    uint32 stm_hz = fn() { .(reg[mem, 0xE000E014, 32] as uint32 + 1) * 1000 }
+    void hal_uart_flush = fn() { while reg[mem, 0x40013800, 32, 6..=6].* == 0 {} }
+    void hal_uart_start = fn(uint32 baud) {
+        pin_input_pullup(10);
+        hal_uart_flush();
+        reg[mem, 0x40013808, 32] = .(.(stm_hz() + baud / 2) / baud) as int32;
+        reg[mem, 0x4001380C, 32] = 0x200C;
+    }
+    void hal_uart_put   = fn(uint8 v) { while reg[mem, 0x40013800, 32, 7..=7].* == 0 {} reg[mem, 0x40013804, 32] = v as int32; }
+    bool hal_uart_ready = fn() { reg[mem, 0x40013800, 32, 5..=5].* != 0 }
+    uint8 hal_uart_get  = fn() { while reg[mem, 0x40013800, 32, 5..=5].* == 0 {} reg[mem, 0x40013804, 32] as uint8 }
+
+    -- Analog, up to 3.3 V: 0..4095 in 6 us
+    void hal_adc_start = fn(int pin) {
+        stm_mode(pin, 0);
+        reg[mem, 0x40021018, 32, 9..=9] = 0b1;
+        if reg[mem, 0x40012408, 32, 0..=0].* == 0 {
+            reg[mem, 0x40012408, 32] = 0x1E0001;                -- on, started by software
+            delay_us(10);
+            reg[mem, 0x40012410, 32] = 0x24924924;              -- 55.5 cycles for each channel
+            reg[mem, 0x40012408, 32, 3..=3] = 0b1;
+            while reg[mem, 0x40012408, 32, 3..=3].* != 0 {}
+            reg[mem, 0x40012408, 32, 2..=2] = 0b1;              -- it measures its own error
+            while reg[mem, 0x40012408, 32, 2..=2].* != 0 {}
+        }
+    }
+    int hal_adc_read = fn(int pin) {
+        let channel := pin;
+        if pin > 15 { channel = pin - 8; }                      -- PB0 is the 8
+        reg[mem, 0x40012434, 32] = channel as int32;
+        reg[mem, 0x40012408, 32, 22..=22] = 0b1;
+        while reg[mem, 0x40012400, 32, 1..=1].* == 0 {}
+        reg[mem, 0x4001244C, 32] as int & 4095
+    }
+
+    -- PWM, 0..255: |pin, timer, compare register|
+    void hal_pwm_start = fn(int pin) {
+        stm_mode(pin, 11);
+        let div := stm_hz() / 255000 - 1;
+        @for |first, last, clock, bit, base, c1, c2, enable, psc, arr, bdtr, egr| in (
+            |0, 3, 0x4002101C, 0, 0x40000000, 0x40000018, 0x4000001C, 0x40000020, 0x40000028, 0x4000002C, 0x40000044, 0x40000014|,
+            |6, 7, 0x4002101C, 1, 0x40000400, 0x40000418, 0x4000041C, 0x40000420, 0x40000428, 0x4000042C, 0x40000444, 0x40000414|,
+            |16, 17, 0x4002101C, 1, 0x40000400, 0x40000418, 0x4000041C, 0x40000420, 0x40000428, 0x4000042C, 0x40000444, 0x40000414|,
+            |22, 25, 0x4002101C, 2, 0x40000800, 0x40000818, 0x4000081C, 0x40000820, 0x40000828, 0x4000082C, 0x40000844, 0x40000814|,
+            |8, 11, 0x40021018, 11, 0x40012C00, 0x40012C18, 0x40012C1C, 0x40012C20, 0x40012C28, 0x40012C2C, 0x40012C44, 0x40012C14|) {
+            if pin >= $first && pin <= $last {
+                reg[mem, $clock, 32, $bit..=$bit] = 0b1;
+                reg[mem, $psc, 32] = div as int32;
+                reg[mem, $arr, 32] = 254;                       -- 255 steps: 255 is always on
+                reg[mem, $c1, 32] = 0x6868;                     -- the 4 channels: PWM, changed at the end of a turn
+                reg[mem, $c2, 32] = 0x6868;
+                reg[mem, $enable, 32] = 0x1111;
+                if $first == 8 { reg[mem, $bdtr, 32] = 0x8000; }        -- only the timer 1 has it
+                reg[mem, $egr, 32] = 1;
+                reg[mem, $base, 32] = 0x81;
+            }
+        }
+    }
+    void hal_pwm_write = fn(int pin, uint8 duty) {
+        @for |p, compare| in (|0, 0x40000034|, |1, 0x40000038|, |2, 0x4000003C|, |3, 0x40000040|, |6, 0x40000434|, |7, 0x40000438|,
+                              |16, 0x4000043C|, |17, 0x40000440|, |22, 0x40000834|, |23, 0x40000838|, |24, 0x4000083C|, |25, 0x40000840|,
+                              |8, 0x40012C34|, |9, 0x40012C38|, |10, 0x40012C3C|, |11, 0x40012C40|) {
+            if pin == $p { reg[mem, $compare, 32] = duty as int32; }
+        }
+    }
+
+    -- No I2C of the chip is used: the one made with the pins is as fast as the bus
+    bool hal_twi_start = fn(int sda, int scl, int khz) { false }
+    void hal_twi_begin = fn() {}
+    void hal_twi_end   = fn() {}
+    bool hal_twi_out   = fn(uint8 v) { false }
+    uint8 hal_twi_in   = fn(bool more) { 0 as uint8 }
+
+    -- SPI: the SPI1. PA5 is SCK, PA7 MOSI, PA6 MISO. Mode 0, the first bit is the highest.
+    void hal_spi_start = fn(uint32 hz) {
+        reg[mem, 0x40021018, 32, 12..=12] = 0b1;
+        stm_mode(5, 11); stm_mode(7, 11); stm_mode(6, 4);
+        let div := 0;
+        let now := stm_hz() / 2;
+        while div < 7 && now > hz { now = now / 2; div += 1; }
+        reg[mem, 0x40013000, 32] = 0;
+        reg[mem, 0x40013000, 32] = .(0x344 | div << 3) as int32;
+    }
+    uint8 hal_spi_byte = fn(uint8 v) {
+        reg[mem, 0x4001300C, 32] = v as int32;
+        while reg[mem, 0x40013008, 32, 0..=0].* == 0 {}
+        reg[mem, 0x4001300C, 32] as uint8
+    }
+    -- The next byte goes in while the last one goes out: no pause between them
+    void hal_spi_write = fn(byte* data, int count) {
+        let i := 0;
+        while i < count {
+            while reg[mem, 0x40013008, 32, 1..=1].* == 0 {}
+            reg[mem, 0x4001300C, 32] = data[i] as uint8 as int32;
+            i++;
+        }
+        while reg[mem, 0x40013008, 32, 1..=1].* == 0 {}
+        while reg[mem, 0x40013008, 32, 7..=7].* != 0 {}
+        let _a := reg[mem, 0x4001300C, 32] as int32;            -- nobody wanted what came
+        let _b := reg[mem, 0x40013008, 32] as int32;
+    }
+    void hal_spi_exchange = fn(byte* data, int count) {
+        let i := 0;
+        while i < count { data[i] = hal_spi_byte(data[i] as uint8) as byte; i++; }
+    }
+
+    -- Pins known when compiling: one write in the register that sets, or in the one that clears
+    @define STM_PIN(NAME, N, B, IN, OUT, SET, CLEAR) {
+        namespace NAME {
+            void output       = fn() { pin_output(N); }
+            void input        = fn() { pin_input(N); }
+            void input_pullup = fn() { pin_input_pullup(N); }
+            void high         = fn() { reg[mem, SET, 32] = 1 << B; }
+            void low          = fn() { reg[mem, CLEAR, 32] = 1 << B; }
+            void toggle       = fn() { if reg[mem, OUT, 32, B..=B].* == 0 { reg[mem, SET, 32] = 1 << B; } else { reg[mem, CLEAR, 32] = 1 << B; } }
+            void write        = fn(bool on) { if on { reg[mem, SET, 32] = 1 << B; } else { reg[mem, CLEAR, 32] = 1 << B; } }
+            bool read         = fn() { reg[mem, IN, 32, B..=B].* != 0 }
+        }
+    }
+    namespace pins {
+        @for |b, m| in (|0, 16|, |1, 17|, |2, 18|, |3, 19|, |4, 20|, |5, 21|, |6, 22|, |7, 23|, |8, 24|, |9, 25|, |10, 26|, |11, 27|, |12, 28|, |13, 29|, |14, 30|, |15, 31|) {
+            STM_PIN(pa$b, $b, $b, 0x40010808, 0x4001080C, 0x40010810, 0x40010814)
+            STM_PIN(pb$b, $m, $b, 0x40010C08, 0x40010C0C, 0x40010C10, 0x40010C14)
+        }
+        @for |b, n| in (|13, 45|, |14, 46|, |15, 47|) { STM_PIN(pc$b, $n, $b, 0x40011008, 0x4001100C, 0x40011010, 0x40011014) }
+    }
+}

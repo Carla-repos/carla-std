@@ -1,0 +1,34 @@
+-- What `panic!("why")` does. It comes by itself with a program that has one.
+--
+-- It writes `panic at file:line:column: why` in the standard error and ends the program with 101. The
+-- ESP32 restarts, as with any other error of the ESP-IDF. The STM32 writes to its UART and stops, and
+-- the Uno stops, with the interrupts off.
+--
+--     void on_panic = fn(c_strz why, c_strz place) { ... }     -- of the program: it's called before
+--
+-- In a function `fn(...) nopanic! { ... }` a panic, its own or of what it calls, doesn't get here: the
+-- function runs its `defer`s and returns zero.
+
+constexpr(runa: arch ~= avr) { @outside { ..@import("sys"); } }
+constexpr(runa: arch == xtensa_lx7) { @outside { extern void abort = fn(); } }
+
+void say = fn(c_strz text) {
+    constexpr(runa: arch ~= avr) {
+        let size := 0;
+        while text[size] != 0 { size++; }
+        write(2, text as byte*, size as uint);
+    }
+}
+
+export void __carla_panic = fn(c_strz why, c_strz place) {
+    say("panic at "); say(place); say(": "); say(why); say("\n");
+    constexpr(runa: os == Windows) { ExitProcess(101 as uint32); }
+    constexpr(runa: os == Darwin) { let _r := syscall! 0x1(101); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE7(101); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x5E(101); }
+    }
+    constexpr(runa: arch == xtensa_lx7) { abort(); }
+    constexpr(runa: arch == avr) { reg[mem, 0x5F, 8, 7..=7] = 0b0; }
+    while true {}
+}

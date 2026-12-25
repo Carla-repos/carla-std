@@ -1,0 +1,99 @@
+-- Memory for many small things. Each `alloc` asks the system for a page; these ask once and share it.
+--
+--     let a := arena.init();                         -- things that end together
+--     let p := a.take(100 as ulong);                 -- zeroed, aligned to 16 bytes
+--     a.reset();                                     -- all of them are gone, the memory stays
+--     a.deinit();
+--
+--     let nodes := pool.init(48 as ulong);           -- things of one size that come and go
+--     let n := nodes.take(); nodes.give(n);
+--     nodes.deinit();
+
+@outside {
+    ..@import("memory");
+    ..@import("mem");
+}
+
+using arena = |byte*, ulong, ulong|;    -- the block (its start has the one before and its size), used, size
+
+const ARENA_BLOCK := 65536;
+
+-- Where the first thing goes: after the two numbers, aligned. (What `alloc` gives isn't, everywhere.)
+ulong arena_start = fn(byte* block) { 32 - .(block as ulong & 15) }
+
+extend arena {
+    arena init = fn(ulong cap) {
+        let size := .(cap + 63) & 0xFFFFFFFFFFFFFFF0 as ulong;
+        let block := alloc(size);
+        let head := block as ulong*;
+        head[1] = size;
+        return block, arena_start(block), size;
+    }
+    arena init = fn() { arena.init(ARENA_BLOCK as ulong) }
+
+    byte* take = fn(self, ulong bytes) {
+        let size := .(bytes + 15) & 0xFFFFFFFFFFFFFFF0 as ulong;
+        let at := self->1.*;
+        if at + size > self->2.* {
+            let cap := self->2.* * 2;               -- each block is twice the last one
+            if cap < size + 48 { cap = size + 48; }
+            let block := alloc(cap);
+            let head := block as ulong*;
+            head[0] = self->0.* as ulong;
+            head[1] = cap;
+            self->0.* = block;
+            self->2.* = cap;
+            at = arena_start(block);
+        }
+        self->1.* = at + size;
+        return self->0.* + at;
+    }
+
+    -- Only the last block, the biggest, stays. What was used of it is zeroed again.
+    void reset = fn(self) {
+        let head := self->0.* as ulong*;
+        arena_free(head[0]);
+        head[0] = 0 as ulong;
+        let start := arena_start(self->0.*);
+        mem_fill(self->0.* + start, 0 as byte, self->1.* - start);
+        self->1.* = start;
+    }
+    void deinit = fn(self) { arena_free(self->0.* as ulong); self->1.* = 0 as ulong; self->2.* = 0 as ulong; }
+}
+
+void arena_free = fn(ulong block) {
+    let at := block;
+    while at != 0 {
+        let head := at as ulong*;
+        let before := head[0];
+        dump(at as byte*);
+        at = before;
+    }
+}
+
+using pool = |arena, ulong, ulong|;     -- the memory, the size of an item, the first free one
+
+extend pool {
+    pool init = fn(ulong size) {
+        let item := size;
+        if item < 8 { item = 8 as ulong; }
+        return arena.init(), item, 0 as ulong;
+    }
+    -- What comes back from `give` isn't zeroed.
+    byte* take = fn(self) {
+        let free := self->2.*;
+        if free != 0 {
+            let next := free as ulong*;
+            self->2.* = next[0];
+            return free as byte*;
+        }
+        let mine := self->0;
+        return mine.*.take(self->1.*);
+    }
+    void give = fn(self, byte* item) {
+        let next := item as ulong*;
+        next[0] = self->2.*;
+        self->2.* = item as ulong;
+    }
+    void deinit = fn(self) { let mine := self->0; mine.*.deinit(); self->2.* = 0 as ulong; }
+}

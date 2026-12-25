@@ -1,0 +1,396 @@
+-- Nashj (نشج, "weaving"): one region of memory with a free list, and no header before each block. It is
+-- the `nashj` of mclibc, written in Carla.
+--
+--     let n := nashj.start(65536 as ulong);    -- how many bytes of data it can hold
+--     let h := n.alloc(100 as ulong);          -- a handle: zeroed, aligned to 16 bytes
+--     let p := nashj.makeraw(h);               -- the address; `h.*.raw()` is the same
+--     n.dump(h);                               -- h stays, and knows that it was freed
+--     let _r := n.coalesce();                  -- closes the gaps: handles stay valid, addresses don't
+--     n.reset();                               -- all of them are gone, the memory stays
+--     n.destroy();                             -- gives everything back
+--
+-- Also: `room` (what the top still has), `capacity` and, of a handle, `is_freed`.
+--
+-- The nashj owns two kinds of memory. The data region has exactly the size given to `start`, and only
+-- what the user asked for:
+--
+--     | user data ->            |            (free room)            |
+--     mem                       mem + offset                        mem + capacity
+--
+-- The nodes and the handles are in other regions (the chunks), mapped when they're needed. A node is
+-- "from this address, this many bytes", and it's always in one of three lists:
+--
+--     used    the live ones; `dump` finds the size here, so nothing is written before the data
+--     free    what was freed, in order of address, joined with its neighbours when they touch
+--     spare   nodes with nothing, to be used again: they are as many as the most that lived at once
+--
+-- A handle is never used again (until `reset`), as it has to keep saying that it was freed.
+--
+-- A mistake (a second `dump`, no room, a handle of another nashj...) writes what happened and ends the
+-- program with 255, as in mclibc. Nothing was touched by then.
+
+@outside {
+    ..@import("sys");
+    ..@import("mem");
+}
+
+-- ------------------------------------------------------------------------------------- the system
+
+constexpr(runa: os == Windows) {
+    ..@import("memory");                                    -- VirtualAlloc and VirtualFree
+}
+constexpr(runa: os == NO_OS or arch == xtensa_lx7) { ..@import("memory"); }
+
+-- `size` new bytes, all 0 and aligned to 16; 0 if the system has none. `alloc` of `memory` puts the size
+-- before what it gives, so it isn't aligned, and it can't fail.
+byte* nashj_map = fn(ulong size) {
+    constexpr(runa: os == Windows) { return VirtualAlloc(0 as ulong, size, 0x3000 as ulong, 4 as ulong); }
+
+    constexpr(runa: os == Linux or os == "android" or os == Darwin) {
+        let at := 0;
+        constexpr(runa: os ~= Darwin) {
+            constexpr(runa: arch == x86_64 or larch == x86_64) { at = syscall! 0x9(0, size, 3, 0x22, -1, 0); }
+            constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { at = syscall! 0xDE(0, size, 3, 0x22, -1, 0); }
+        }
+        constexpr(runa: os == Darwin) { at = syscall! 0xC5(0, size, 3, 0x1002, -1, 0); }
+        -- an error is from -4095 to -1, or a small number in macOS
+        if at < 4096 && at > -4096 : return 0 as byte*;
+        return at as byte*;
+    }
+
+    -- a microcontroller: its heap, with what it gave kept right before
+    constexpr(runa: os == NO_OS or arch == xtensa_lx7) {
+        let own := alloc(size + 16);
+        if own as uint == 0 : return own;
+        let out := own + .(16 - .(own as uint & 15) as int);
+        let before := .(out - 4) as uint32*;
+        before.* = own as uint as uint32;
+        return out;
+    }
+}
+
+-- False if the system didn't take it
+bool nashj_unmap = fn(byte* at, ulong size) {
+    constexpr(runa: os == Windows) { return VirtualFree(at, 0 as ulong, 0x8000 as ulong) != 0; }
+    constexpr(runa: os == Darwin) { return .(syscall! 0x49(at, size)) == 0; }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return .(syscall! 0xB(at, size)) == 0; }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return .(syscall! 0xD7(at, size)) == 0; }
+    }
+    constexpr(runa: os == NO_OS or arch == xtensa_lx7) {
+        let before := .(at - 4) as uint32*;
+        dump(before.* as uint as byte*);
+        return true;
+    }
+}
+
+void nashj_say = fn(c_strz text) {
+    let size := 0;
+    while text[size] != 0 { size++; }
+    write(1, text as byte*, size as uint);
+}
+
+void nashj_error = fn(c_strz text) {
+    nashj_say("[nashj]: A runtime error occurred\n~ ");
+    nashj_say(text);
+    nashj_say("\n");
+    constexpr(runa: os == Windows) { ExitProcess(0xFF as uint32); }
+    constexpr(runa: os == Darwin) { let _r := syscall! 0x1(255); }
+    constexpr(runa: os == Linux or os == "android") {
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE7(255); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x5E(255); }
+    }
+    constexpr(runa: os == NO_OS or arch == xtensa_lx7) { while true {} }
+}
+
+-- -------------------------------------------------------------------------------------- the types
+
+-- What `alloc` gives: if it was freed, and the address
+using nashj_ref = |byte, byte*|;
+-- A range: the address, the size, the next node (0 at the end) and, if it's live, its handle
+using nashj_node = |byte*, ulong, ulong, nashj_ref*|;
+-- The start of a chunk: the one before (or 0) and its size
+using nashj_chunk = |ulong, ulong|;
+
+-- 0 mem  1 capacity  2 offset  3 the newest chunk  4 what is used of it  5 free  6 used  7 spare
+using nashj = |byte*, ulong, ulong, ulong, ulong, ulong, ulong, ulong|;
+
+const NASHJ_CHUNK := 4096;
+
+extend nashj_ref {
+    bool is_freed = fn(self) { self->0.* != 0 }
+    -- The address: an error if there's no handle, or if it was freed
+    byte* raw = fn(self) {
+        if self as uint == 0 {
+            nashj_error("Null handle. It has no address.");
+            return 0 as byte*;
+        }
+        if self->0.* != 0 {
+            nashj_error("Address already freed. You can't get its raw address.");
+            return 0 as byte*;
+        }
+        return self->1.*;
+    }
+}
+
+-- ----------------------------------------------------------------------------------- bookkeeping
+
+-- Leaves room for `size` bytes in the newest chunk. False, with nothing changed, if there's no memory.
+-- The old chunks stay where they are, so nodes and handles never move.
+bool nashj_reserve = fn(nashj* a, ulong size) {
+    if a->3.* != 0 {
+        let now := a->3.* as nashj_chunk*;
+        if now->1.* - a->4.* >= size : return true;
+    }
+    let length := size + .(@sizeof(nashj_chunk) as ulong);
+    if length < NASHJ_CHUNK { length = NASHJ_CHUNK as ulong; }
+    let new := nashj_map(length) as nashj_chunk*;
+    if new as uint == 0 : return false;
+    new->0.* = a->3.*;
+    new->1.* = length;
+    a->3.* = new as ulong;
+    a->4.* = @sizeof(nashj_chunk) as ulong;
+    return true;
+}
+
+-- `size` bytes of the chunk, reserved before
+byte* nashj_entry = fn(nashj* a, ulong size) {
+    let at := a->3.* + a->4.*;
+    a->4.* += size;
+    return at as byte*;
+}
+
+-- What `nashj_new_node` is going to take of the chunk
+ulong nashj_node_cost = fn(nashj* a) {
+    if a->7.* != 0 : return 0 as ulong;
+    return @sizeof(nashj_node) as ulong;
+}
+nashj_node* nashj_new_node = fn(nashj* a) {
+    if a->7.* != 0 {
+        let n := a->7.* as nashj_node*;
+        a->7.* = n->2.*;
+        return n;
+    }
+    return nashj_entry(a, @sizeof(nashj_node) as ulong) as nashj_node*;
+}
+void nashj_give_node = fn(nashj* a, nashj_node* n) {
+    n->2.* = a->7.*;
+    a->7.* = n as ulong;
+}
+
+-- Gives back every chunk, and all the nodes and handles with them
+bool nashj_free_chunks = fn(nashj* a) {
+    let ok := true;
+    let at := a->3.*;
+    while at != 0 {
+        let chunk := at as nashj_chunk*;
+        let before := chunk->0.*;
+        if !nashj_unmap(at as byte*, chunk->1.*) { ok = false; }
+        at = before;
+    }
+    a->3.* = 0 as ulong;
+    a->4.* = 0 as ulong;
+    return ok;
+}
+
+-- -------------------------------------------------------------------------------------- the nashj
+
+extend nashj {
+    -- With room for `bytes` of data: the nodes and the handles don't count.
+    nashj start = fn(ulong bytes) {
+        let mem := nashj_map(bytes);
+        let capacity := bytes;
+        if mem as uint == 0 {
+            nashj_error("Could not obtain memory from the operating system.");
+            capacity = 0 as ulong;
+        }
+        return mem, capacity, 0 as ulong, 0 as ulong, 0 as ulong, 0 as ulong, 0 as ulong, 0 as ulong;
+    }
+
+    ulong capacity = fn(self) { self->1.* }
+    -- What was never given, or came back to the top. The gaps don't count: see `coalesce`.
+    ulong room = fn(self) { self->1.* - self->2.* }
+
+    -- `size` bytes, all 0. The first free range where it fits, or else the top.
+    nashj_ref* alloc = fn(self, ulong size) {
+        let none := 0 as nashj_ref*;
+        if size == 0 {
+            nashj_error("Can't allocate zero bytes.");
+            return none;
+        }
+        if size + 16 < size {                       -- it went around
+            nashj_error("The requested size is too large.");
+            return none;
+        }
+        let total := .(size + 15) / 16 * 16;
+        let handle_size := @sizeof(nashj_ref) as ulong;
+
+        -- `link` is the place that says where the node is, so it can be taken out without the one before
+        let link := self->5;
+        let n := link.* as nashj_node*;
+        while link.* != 0 && n->1.* < total { link = n->2; n = link.* as nashj_node*; }
+        let found := link.* != 0;
+        let perfect := false;
+        if found { perfect = n->1.* == total; }
+
+        -- everything is checked before anything is touched
+        if !found && total > self->1.* - self->2.* {
+            nashj_error("Out of memory: no room left in the data area for the allocation.");
+            return none;
+        }
+        let need := handle_size;
+        if !perfect { need += nashj_node_cost(self); }
+        if !nashj_reserve(self, need) {
+            nashj_error("Could not obtain memory for the bookkeeping.");
+            return none;
+        }
+
+        let h := nashj_entry(self, handle_size) as nashj_ref*;
+        let r := n;
+        if perfect { link.* = n->2.*; }             -- the free node is now the one of this range
+        else {
+            r = nashj_new_node(self);
+            if found {                              -- the front of the range, that gets smaller
+                r->0.* = n->0.*;
+                n->0.* = n->0.* + total;
+                n->1.* -= total;
+            } else {
+                r->0.* = self->0.* + self->2.*;
+                self->2.* += total;
+            }
+        }
+
+        r->1.* = total;
+        mem_fill(r->0.*, 0 as byte, total);         -- it could have been used before
+        h->0.* = 0 as byte;
+        h->1.* = r->0.*;
+        r->3.* = h;
+        r->2.* = self->6.*;
+        self->6.* = r as ulong;
+        return h;
+    }
+
+    byte* makeraw = fn(nashj_ref* h) { h.*.raw() }
+
+    -- Frees what the handle has. No handle (0) does nothing.
+    void dump = fn(self, nashj_ref* h) {
+        if h as uint == 0 { return; }
+        if h->0.* != 0 {
+            nashj_error("Address already freed. You can't free it twice.");
+            return;
+        }
+
+        let link := self->6;
+        let r := link.* as nashj_node*;
+        let found := false;
+        while !found && link.* != 0 {
+            r = link.* as nashj_node*;
+            if r->3.* == h && r->0.* == h->1.* { found = true; }
+            else { link = r->2; }
+        }
+        if !found {
+            nashj_error("This handle does not belong to this allocator.");
+            return;
+        }
+        link.* = r->2.*;
+        h->0.* = 1 as byte;
+
+        -- its place between the free ones: `into` is what says where `next` is
+        let into := self->5;
+        let before := 0 as nashj_node*;
+        let next := into.* as nashj_node*;
+        let start := r->0.* as ulong;
+        while into.* != 0 && next->0.* as ulong < start {
+            before = next;
+            into = next->2;
+            next = into.* as nashj_node*;
+        }
+        r->2.* = into.*;
+
+        if into.* != 0 && start + r->1.* == next->0.* as ulong {
+            r->1.* += next->1.*;
+            r->2.* = next->2.*;
+            nashj_give_node(self, next);
+        }
+
+        let touches := false;
+        if before as uint != 0 { touches = before->0.* as ulong + before->1.* == start; }
+        if touches {
+            before->1.* += r->1.*;
+            before->2.* = r->2.*;
+            nashj_give_node(self, r);
+            r = before;
+        } else { into.* = r as ulong; }
+
+        -- the last one touches the top: the top comes down, and the range isn't needed
+        let base := self->0.* as ulong;
+        if r->0.* as ulong + r->1.* == base + self->2.* {
+            self->2.* = r->0.* as ulong - base;
+            let last := self->5;
+            while last.* != r as ulong { let at := last.* as nashj_node*; last = at->2; }
+            last.* = 0 as ulong;
+            nashj_give_node(self, r);
+        }
+    }
+
+    -- Slides the live ones down, over the gaps. What they had is read from a copy, so the order in which
+    -- they move doesn't matter. The handles know the new addresses; the ones of `makeraw` are wrong now.
+    -- 0, or -1 (with nothing moved) if there's no memory for the copy.
+    int coalesce = fn(self) {
+        if self->5.* == 0 : return 0;
+
+        let used := self->2.*;
+        let copy := nashj_map(used);
+        if copy as uint == 0 {
+            nashj_error("Could not obtain the temporary copy. Nothing was moved.");
+            return -1;
+        }
+        mem_copy(copy, self->0.*, used);
+
+        let at := self->6.*;
+        while at != 0 {
+            let n := at as nashj_node*;
+            let old := n->0.* as ulong;
+            let shift := 0 as ulong;                -- the free bytes below it
+            let gap := self->5.*;
+            while gap != 0 {
+                let f := gap as nashj_node*;
+                if f->0.* as ulong < old { shift += f->1.*; gap = f->2.*; }
+                else { gap = 0 as ulong; }          -- they are in order
+            }
+            if shift != 0 {
+                n->0.* = .(old - shift) as byte*;
+                mem_copy(n->0.*, copy + .(old - self->0.* as ulong), n->1.*);
+                let h := n->3.*;
+                h->1.* = n->0.*;
+            }
+            at = n->2.*;
+        }
+
+        while self->5.* != 0 {
+            let f := self->5.* as nashj_node*;
+            self->5.* = f->2.*;
+            self->2.* -= f->1.*;
+            nashj_give_node(self, f);
+        }
+
+        if !nashj_unmap(copy, used) { nashj_error("Could not release the temporary copy."); }
+        return 0;
+    }
+
+    -- As it was after `start`. No handle or address is valid any more.
+    void reset = fn(self) {
+        if !nashj_free_chunks(self) { nashj_error("Could not return the bookkeeping memory to the operating system."); }
+        self->2.* = 0 as ulong;
+        @for list in (5, 6, 7) { self->$list.* = 0 as ulong; }
+    }
+
+    -- Leaves an empty nashj: doing it again is harmless.
+    void destroy = fn(self) {
+        let ok := nashj_free_chunks(self);
+        if self->0.* as uint != 0 { if !nashj_unmap(self->0.*, self->1.*) { ok = false; } }
+        if !ok { nashj_error("Could not return the memory to the operating system."); }
+        self->0.* = 0 as byte*;
+        @for field in (1, 2, 5, 6, 7) { self->$field.* = 0 as ulong; }
+    }
+}

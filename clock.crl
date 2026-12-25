@@ -1,0 +1,84 @@
+-- Time, in Linux, Android, macOS and Windows.
+--
+--     let start := clock.now();  ...  start.elapsed_ms()
+--     sleep_ms(20);
+--     unix_seconds()
+
+constexpr(runa: os == Windows) {
+    extern int32 QueryPerformanceCounter = fn(int64* ticks);
+    extern int32 QueryPerformanceFrequency = fn(int64* ticks);
+    extern void GetSystemTimeAsFileTime = fn(uint64* time);
+    extern void Sleep = fn(uint32 ms);
+}
+
+-- Nanoseconds since some moment, that never go back: only for differences.
+int64 clock_ns = fn() {
+    constexpr(runa: os == Windows) {
+        let ticks := 0 as int64;
+        let each := 1 as int64;
+        QueryPerformanceCounter(&ticks);
+        QueryPerformanceFrequency(&each);
+        -- in two parts, as ticks * 1e9 is too big
+        return ticks / each * 1000000000 + ticks % each * 1000000000 / each;
+    }
+    -- gettimeofday also gives the ticks of the machine, 24 millions each second (Apple Silicon)
+    constexpr(runa: os == Darwin) {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        let ticks := 0 as int64;
+        let _r := syscall! 0x74(&now, 0, &ticks);
+        return ticks / 3 * 125 + ticks % 3 * 125 / 3;
+    }
+    constexpr(runa: os == Linux or os == "android") {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE4(1, &now); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x71(1, &now); }
+        return now[0] * 1000000000 + now[1];
+    }
+}
+
+-- Nanoseconds since 1970, UTC.
+int64 unix_ns = fn() {
+    constexpr(runa: os == Windows) {
+        let time := 0 as uint64;                    -- 100 ns since 1601
+        GetSystemTimeAsFileTime(&time);
+        return .(time as int64 - 116444736000000000) * 100;
+    }
+    constexpr(runa: os == Darwin) {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        let _r := syscall! 0x74(&now, 0, 0);
+        return now[0] * 1000000000 + .(now[1] & 0xFFFFFFFF) * 1000;
+    }
+    constexpr(runa: os == Linux or os == "android") {
+        let now := .[int64; 2] { 0 as int64, 0 as int64 };
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE4(0, &now); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x71(0, &now); }
+        return now[0] * 1000000000 + now[1];
+    }
+}
+int64 unix_seconds = fn() { unix_ns() / 1000000000 }
+
+void sleep_ns = fn(int64 ns) {
+    if ns <= 0 : return;
+    constexpr(runa: os == Windows) { Sleep(.(.(ns + 999999) / 1000000) as uint32); }
+    constexpr(runa: os == Darwin) {
+        let time := .[int64; 2] { ns / 1000000000, ns % 1000000000 / 1000 };
+        let _r := syscall! 0x5D(0, 0, 0, 0, &time);         -- select, with nothing to wait for
+    }
+    constexpr(runa: os == Linux or os == "android") {
+        let time := .[int64; 2] { ns / 1000000000, ns % 1000000000 };
+        constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0x23(&time, 0); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x65(&time, 0); }
+    }
+}
+void sleep_ms = fn(int ms) { sleep_ns(.(ms as int64) * 1000000); }
+
+using clock = int64;
+
+extend clock {
+    clock now = fn() { clock_ns() as clock }
+    int64 elapsed_ns = fn(self) { clock_ns() - self.* as int64 }
+    int64 elapsed_us = fn(self) { self.*.elapsed_ns() / 1000 }
+    int64 elapsed_ms = fn(self) { self.*.elapsed_ns() / 1000000 }
+    -- The time since the last one, and it starts again.
+    int64 lap = fn(self) { let now := clock_ns(); let ns := now - self.* as int64; self.* = now as clock; ns }
+}

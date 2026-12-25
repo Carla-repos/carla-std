@@ -1,0 +1,165 @@
+-- What is done with a list, of any type: a pointer to its first item and how many there are.
+--
+--   with `<`          sort  is_sorted  search  min_of  max_of
+--   with `compare`    sort_items  search_items   (texts, or a type of yours: see `Ordered`)
+--   any               sum_of  place_of  has_item  count_items  reverse_items
+
+@outside {
+    ..@import("concepts");
+    ..@import("mem");
+}
+
+void sort_small = fn<T>(T* list, ulong n) {
+    let i := 1 as ulong;
+    while i < n {
+        let one := list[i];
+        let j := i;
+        while j > 0 { if !.(one < list[j - 1]) { break; } list[j] = list[j - 1]; j -= 1; }
+        list[j] = one;
+        i++;
+    }
+}
+void sort_heap = fn<T>(T* list, ulong n) {
+    let start := n / 2;
+    let end := n;
+    while end > 1 {
+        if start > 0 { start -= 1; }
+        else { end -= 1; let last := list[end]; list[end] = list[0]; list[0] = last; }
+        let one := list[start];
+        let at := start;
+        while at * 2 + 1 < end {
+            let child := at * 2 + 1;
+            if child + 1 < end { if list[child] < list[child + 1] { child++; } }
+            if !.(one < list[child]) : break;
+            list[at] = list[child];
+            at = child;
+        }
+        list[at] = one;
+    }
+}
+-- Quicksort with the median of three. The short pieces are inserted, and a bad case (`deep` is over)
+-- goes to the heap, so it is never quadratic.
+void sort_part = fn<T>(T* items, ulong count, int depth) {
+    let list := items;
+    let n := count;
+    let deep := depth;
+    while n > 24 {
+        if deep == 0 { sort_heap(list, n); return; }
+        deep -= 1;
+        let a := list[0]; let b := list[n / 2]; let c := list[n - 1];
+        if b < a { let t := a; a = b; b = t; }
+        if c < b { b = c; if b < a { b = a; } }
+
+        let i := 0 as ulong;
+        let j := n - 1;
+        while true {
+            while list[i] < b { i++; }
+            while b < list[j] { j -= 1; }
+            if i >= j : break;
+            let t := list[i]; list[i] = list[j]; list[j] = t;
+            i++;
+            j -= 1;
+        }
+        let left := j + 1;
+        if left < n - left { sort_part(list, left, deep); list = list + left; n -= left; }
+        else { sort_part(list + left, n - left, deep); n = left; }
+    }
+    sort_small(list, n);
+}
+void sort = fn<T>(T* list, ulong n) { sort_part(list, n, 60); }
+
+bool is_sorted = fn<T>(T* list, ulong n) {
+    let i := 1 as ulong;
+    while i < n { if list[i] < list[i - 1] { return false; } i++; }
+    return true;
+}
+-- The first place where `what` could be in a sorted list, and if it is there.
+|ulong, bool| search = fn<T>(T* list, ulong n, T what) {
+    let from := 0 as ulong;
+    let left := n;
+    while left > 0 {
+        let middle := left / 2;
+        if list[from + middle] < what { from += middle + 1; left -= middle + 1; } else { left = middle; }
+    }
+    if from == n : return from, false;
+    return from, !.(what < list[from]);
+}
+T min_of = fn<T>(T* list, ulong n) {
+    let best := list[0];
+    let i := 1 as ulong;
+    while i < n { if list[i] < best { best = list[i]; } i++; }
+    return best;
+}
+T max_of = fn<T>(T* list, ulong n) {
+    let best := list[0];
+    let i := 1 as ulong;
+    while i < n { if best < list[i] { best = list[i]; } i++; }
+    return best;
+}
+
+-- A merge sort: it keeps the order of the equal ones, and compares less, which is what is slow here.
+void sort_items = fn<T: Ordered>(T* list, ulong n) {
+    if n < 2 : return;
+    let other := .(alloc(n * .(@sizeof(T) as ulong))) as T*;
+    let from := list;
+    let to := other;
+    let size := 1 as ulong;
+    while size < n {
+        let start := 0 as ulong;
+        while start < n {
+            let mid := start + size; if mid > n { mid = n; }
+            let end := mid + size; if end > n { end = n; }
+            let i := start; let j := mid; let k := start;
+            while i < mid && j < end {
+                let a := from[i]; let b := from[j];
+                if b.compare(a) < 0 { to[k] = b; j++; } else { to[k] = a; i++; }
+                k++;
+            }
+            while i < mid { to[k] = from[i]; i++; k++; }
+            while j < end { to[k] = from[j]; j++; k++; }
+            start = end;
+        }
+        let t := from; from = to; to = t;
+        size = size * 2;
+    }
+    if from != list { copy_items(list, from, n); }
+    dump(other as byte*);
+}
+|ulong, bool| search_items = fn<T: Ordered>(T* list, ulong n, T what) {
+    let from := 0 as ulong;
+    let left := n;
+    while left > 0 {
+        let middle := left / 2;
+        let one := list[from + middle];
+        if one.compare(what) < 0 { from += middle + 1; left -= middle + 1; } else { left = middle; }
+    }
+    if from == n : return from, false;
+    let found := list[from];
+    return from, found.compare(what) == 0;
+}
+
+T sum_of = fn<T>(T* list, ulong n) {
+    let total := 0 as T;
+    let i := 0 as ulong;
+    while i < n { total = total + list[i]; i++; }
+    total
+}
+-- `n` if it isn't there.
+ulong place_of = fn<T>(T* list, ulong n, T what) {
+    let i := 0 as ulong;
+    while i < n { if list[i] == what { return i; } i++; }
+    return n;
+}
+bool has_item = fn<T>(T* list, ulong n, T what) { place_of(list, n, what) < n }
+ulong count_items = fn<T>(T* list, ulong n, T what) {
+    let i := 0 as ulong;
+    let out := 0 as ulong;
+    while i < n { if list[i] == what { out++; } i++; }
+    out
+}
+void reverse_items = fn<T>(T* list, ulong n) {
+    if n == 0 : return;
+    let i := 0 as ulong;
+    let j := n - 1;
+    while i < j { let t := list[i]; list[i] = list[j]; list[j] = t; i++; j -= 1; }
+}

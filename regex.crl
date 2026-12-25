@@ -1,0 +1,848 @@
+-- Regular expressions in linear time: no pattern can make them slow, whatever the text is.
+--
+--     let date := regex.init("(\\d+)-(\\d+)");
+--     if date.matches(line) { ... }
+--     if let found, ok := date.find(line); ok { io.println(found); io.println(date.group(1)); }
+--     let it := date.find_all(line); while it.next(&found) { ... }
+--     let text := date.replaced(line, "$2/$1");
+--     date.deinit();
+--
+--   a.c      any character but a line feed      a|b      one or the other
+--   [a-z_]   one of these, [^...] none          (a) (?:a)  a group, one that isn't kept
+--   \d \w \s digit, word, space; \D \W \S not   a* a+ a? a{2} a{2,} a{2,5}   greedy; `?` after it: lazy
+--   ^ $ \b \B  start, end, word boundary or not (?i) (?m) at the start: ignore case, ^ $ in each line
+--
+-- The text is UTF-8: `.` and `[^a]` take a whole letter, and `[áé]` works. Which match wins is what
+-- Perl says: the leftmost one, and then the first alternative.
+--
+-- It is a set of threads that go through the text once (Pike). Most of the text doesn't even need
+-- that: a fixed start is searched with `mem_find`, and a table that is filled while it runs (a lazy
+-- DFA) takes one load for each byte and tells where the threads are needed.
+--
+-- A `regex` has its own memory for searching: don't use the same one in two threads.
+
+@outside {
+    ..@import("text");
+}
+
+const RE_CHAR  := 0;       -- x: the byte
+const RE_CLASS := 1;       -- x: which class
+const RE_MATCH := 2;
+const RE_SPLIT := 3;       -- x: where first, y: where then, from here
+const RE_JUMP  := 4;       -- x
+const RE_SAVE  := 5;       -- x: the slot
+const RE_START := 6;       -- the four below look at the place, x: 1 for lines
+const RE_END   := 7;
+const RE_EDGE  := 8;
+const RE_INNER := 9;
+
+const RE_CODE    := 16384;  -- instructions
+const RE_CLASSES := 1024;
+const RE_STATES  := 1024;   -- of the DFA, which starts again when they are over
+const RE_SMALL   := 1000;   -- a longer program doesn't use the DFA
+const RE_DEPTH   := 200;    -- groups inside of groups
+
+const RE_FRESH  := 1;       -- flags of a state of the DFA: nothing has started yet,
+const RE_CLOSED := 2;       -- there was a match, so nothing else starts,
+const RE_FOUND  := 4;       -- there is a match here
+
+using regex = |
+    uint32*,        -- 0  the program, 3 numbers each
+    int,            -- 1  how many instructions
+    uint64*,        -- 2  the classes, 256 bits each
+    int,            -- 3  how many
+    int,            -- 4  groups, and 0 is the whole match
+    byte*,          -- 5  how every match starts
+    ulong,          -- 6  and its size
+    int,            -- 7  where the pattern is wrong, from 1. 0 if it isn't
+    byte*,          -- 8  the threads
+    byte*,          -- 9  the DFA, or nil
+    int,            -- 10 how many states it has
+    ulong*,         -- 11 the places of the last match
+    byte*,          -- 12 the text of it
+    ulong           -- 13
+|;
+
+-- ---------------------------------------------------------------------------- the pattern
+
+using regex_parser = |byte*, int, int, bool, bool, regex*, int|;     -- pattern, size, place, fold, lines, , depth
+
+extend regex_parser {
+    regex_parser init = fn(byte* pattern, int size, int at, bool fold, bool lines, regex* re) {
+        return pattern, size, at, fold, lines, re, 0;
+    }
+    int peek = fn(self) {
+        if self->2.* >= self->1.* : return -1;
+        return self->0.*[self->2.*] as uint8 as int;
+    }
+    int take = fn(self) { let c := self.*.peek(); self->2.* += 1; c }
+    bool eat = fn(self, int c) { if self.*.peek() == c { self->2.* += 1; return true; } false }
+
+    bool ok = fn(self) { let re := self->5.*; re->7.* == 0 }
+    void fail = fn(self) { let re := self->5.*; if re->7.* == 0 { re->7.* = self->2.* + 1; } }
+
+    void emit = fn(self, int op, int x, int y) {
+        let re := self->5.*;
+        if re->1.* >= RE_CODE - 1 { self.*.fail(); return; }
+        let at := re->0.* + re->1.* * 3;
+        at[0] = op as uint32; at[1] = x as uint32; at[2] = y as uint32;
+        re->1.* += 1;
+    }
+    -- The jumps count from where they are, so a piece can be moved or copied as it is.
+    void insert = fn(self, int where, int op, int x, int y) {
+        self.*.emit(op, x, y);
+        if !self.*.ok() : return;
+        let re := self->5.*;
+        let code := re->0.*;
+        let n := re->1.*;
+        mem_move(.(code + .(where + 1) * 3) as byte*, .(code + where * 3) as byte*, .(.(n - 1 - where) * 12) as ulong);
+        let at := code + where * 3;
+        at[0] = op as uint32; at[1] = x as uint32; at[2] = y as uint32;
+    }
+    void again = fn(self, int from, int size) {
+        let re := self->5.*;
+        if re->1.* + size >= RE_CODE { self.*.fail(); return; }
+        mem_copy(.(re->0.* + re->1.* * 3) as byte*, .(re->0.* + from * 3) as byte*, .(size * 12) as ulong);
+        re->1.* += size;
+    }
+
+    uint64* new_class = fn(self) {
+        let re := self->5.*;
+        if re->3.* >= RE_CLASSES { self.*.fail(); return re->2.*; }
+        let at := re->2.* + re->3.* * 4;
+        at[0] = 0 as uint64; at[1] = 0 as uint64; at[2] = 0 as uint64; at[3] = 0 as uint64;
+        re->3.* += 1;
+        at
+    }
+    void add_range = fn(self, uint64* class, int from, int to) {
+        let c := from;
+        while c <= to { class[c >> 6] = class[c >> 6] | .(1 as uint64 << .(c & 63) as uint64); c++; }
+    }
+    -- The bytes of `\d`, `\w`, `\s` and the opposite ones.
+    bool add_named = fn(self, uint64* class, int name) {
+        let set := .[uint64; 4] { 0 as uint64, 0 as uint64, 0 as uint64, 0 as uint64 };
+        let bits := &set as uint64*;
+        switch name | 32 {
+            case 100: self.*.add_range(bits, 48, 57);
+            case 119: {
+                self.*.add_range(bits, 48, 57); self.*.add_range(bits, 65, 90);
+                self.*.add_range(bits, 97, 122); self.*.add_range(bits, 95, 95);
+            }
+            case 115: { self.*.add_range(bits, 9, 13); self.*.add_range(bits, 32, 32); }
+            default: return false;
+        }
+        let i := 0;
+        while i < 4 {
+            let v := bits[i];
+            if name & 32 == 0 { v = !v; if i > 1 { v = 0 as uint64; } }     -- only ASCII
+            class[i] = class[i] | v;
+            i++;
+        }
+        return true;
+    }
+    void rest_of_letter = fn(self) {            -- [\x80-\xBF]*
+        let class := self.*.new_class();
+        self.*.add_range(class, 128, 191);
+        let re := self->5.*;
+        self.*.emit(RE_SPLIT, 1, 3);
+        self.*.emit(RE_CLASS, re->3.* - 1, 0);
+        self.*.emit(RE_JUMP, -2, 0);
+    }
+    void not_these = fn(self, uint64* class) {
+        class[0] = !class[0]; class[1] = !class[1];
+        class[2] = 0 as uint64;
+        class[3] = !class[2];
+    }
+
+    int hex = fn(self) {
+        let v := 0;
+        let i := 0;
+        while i < 2 {
+            let c := self.*.take();
+            if c >= 48 && c <= 57 { v = v * 16 + c - 48; }
+            else if c | 32 >= 97 && c | 32 <= 102 { v = v * 16 + .(c | 32) - 87; }
+            else { self.*.fail(); }
+            i++;
+        }
+        v
+    }
+    -- What is after a `\`, if it is one byte.
+    int escaped = fn(self, int c) {
+        switch c {
+            case 110: return 10;
+            case 116: return 9;
+            case 114: return 13;
+            case 102: return 12;
+            case 118: return 11;
+            case 48: return 0;
+            case 120: return self.*.hex();
+            default: {
+                -- a letter that means nothing is a mistake
+                if .(c | 32) >= 97 && .(c | 32) <= 122 || c < 0 || c >= 48 && c <= 57 { self.*.fail(); }
+                return c;
+            }
+        }
+    }
+    void letter = fn(self, int c) {
+        let low := c | 32;
+        if self->3.* && low >= 97 && low <= 122 {
+            let class := self.*.new_class();
+            self.*.add_range(class, low, low); self.*.add_range(class, low - 32, low - 32);
+            let re := self->5.*;
+            self.*.emit(RE_CLASS, re->3.* - 1, 0);
+        } else { self.*.emit(RE_CHAR, c, 0); }
+    }
+
+    void class = fn(self) {
+        let bits := self.*.new_class();
+        let re := self->5.*;
+        let which := re->3.* - 1;
+        let start := re->1.*;
+        let not := self.*.eat(94);
+        let first := true;
+        let wide := 0;                          -- letters of more than one byte
+
+        while self.*.ok() {
+            let c := self.*.take();
+            if c < 0 { self.*.fail(); return; }
+            if c == 93 && !first : break;
+            first = false;
+
+            if c >= 128 {
+                if not { self.*.fail(); return; }
+                -- one more alternative, before the others
+                let n := 0;
+                let at := re->1.*;
+                self.*.emit(RE_CHAR, c, 0);
+                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(RE_CHAR, self.*.take(), 0); n++; }
+                self.*.insert(at, RE_SPLIT, 1, n + 3);
+                self.*.emit(RE_JUMP, 0, 0);
+                wide++;
+                if self.*.peek() == 45 { self.*.fail(); return; }
+                continue;
+            }
+            if c == 92 {
+                c = self.*.take();
+                if self.*.add_named(bits, c) : continue;
+                c = self.*.escaped(c);
+            }
+            let to := c;
+            if self.*.peek() == 45 && self->2.* + 1 < self->1.* {
+                if self->0.*[self->2.* + 1] != 93 {
+                    self->2.* += 1;
+                    to = self.*.take();
+                    if to == 92 { to = self.*.escaped(self.*.take()); }
+                    if to < c || to > 127 { self.*.fail(); return; }
+                }
+            }
+            self.*.add_range(bits, c, to);
+        }
+
+        if self->3.* {                          -- both cases of each letter
+            let letters := bits[1] & 0x07FFFFFE07FFFFFE;
+            let shift := 32 as uint64;
+            bits[1] = bits[1] | .(letters << shift) | .(letters >> shift);
+        }
+        if not { self.*.not_these(bits); }
+        self.*.emit(RE_CLASS, which, 0);
+        if not { self.*.rest_of_letter(); }
+
+        -- the jumps of the letters go to the end
+        let i := start;
+        while i < re->1.* {
+            let at := re->0.* + i * 3;
+            if wide > 0 && at[0] == RE_JUMP as uint32 && at[1] == 0 { at[1] = .(re->1.* - i) as uint32; }
+            i++;
+        }
+    }
+
+    void atom = fn(self) {
+        let re := self->5.*;
+        let c := self.*.take();
+        switch c {
+            case 40: {
+                let kept := true;
+                if self.*.peek() == 63 {
+                    self->2.* += 1;
+                    if !self.*.eat(58) { self.*.fail(); return; }
+                    kept = false;
+                }
+                let group := re->4.*;
+                if kept { re->4.* += 1; self.*.emit(RE_SAVE, group * 2, 0); }
+                self->6.* += 1;
+                if self->6.* > RE_DEPTH { self.*.fail(); return; }
+                self.*.either();
+                self->6.* -= 1;
+                if !self.*.eat(41) { self.*.fail(); return; }
+                if kept { self.*.emit(RE_SAVE, group * 2 + 1, 0); }
+            }
+            case 91: self.*.class();
+            case 46: {
+                let class := self.*.new_class();
+                self.*.add_range(class, 10, 10);
+                self.*.not_these(class);
+                self.*.emit(RE_CLASS, re->3.* - 1, 0);
+                self.*.rest_of_letter();
+            }
+            case 94: self.*.emit(RE_START, self->4.* as int, 0);
+            case 36: self.*.emit(RE_END, self->4.* as int, 0);
+            case 92: {
+                c = self.*.take();
+                if c == 98 { self.*.emit(RE_EDGE, 0, 0); return; }
+                if c == 66 { self.*.emit(RE_INNER, 0, 0); return; }
+                let name := c | 32;
+                if name == 100 || name == 119 || name == 115 {
+                    let class := self.*.new_class();
+                    if c != name {
+                        self.*.add_named(class, name);
+                        self.*.not_these(class);
+                    } else { self.*.add_named(class, c); }
+                    self.*.emit(RE_CLASS, re->3.* - 1, 0);
+                    if c != name { self.*.rest_of_letter(); }
+                    return;
+                }
+                self.*.letter(self.*.escaped(c));
+            }
+            case 42, 43, 63: self.*.fail();     -- nothing to repeat
+            default: {
+                if c < 192 { self.*.letter(c); return; }
+                self.*.emit(RE_CHAR, c, 0);     -- a letter is one thing for what repeats it
+                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(RE_CHAR, self.*.take(), 0); }
+            }
+        }
+    }
+
+    -- The number of a `{2,5}`, or -1.
+    int number = fn(self) {
+        let v := -1;
+        while self.*.peek() >= 48 && self.*.peek() <= 57 {
+            if v < 0 { v = 0; }
+            v = v * 10 + self.*.take() - 48;
+            if v > 1000 { self.*.fail(); v = 1000; }
+        }
+        v
+    }
+
+    -- What was written from `start` on, from `least` to `most` times. -1: no limit.
+    void times = fn(self, int start, int least, int most, bool lazy) {
+        let re := self->5.*;
+        let size := re->1.* - start;
+        if least == 1 && most < 0 {             -- a+
+            if lazy { self.*.emit(RE_SPLIT, 1, 0 - size); } else { self.*.emit(RE_SPLIT, 0 - size, 1); }
+            return;
+        }
+        if least == 0 && most < 0 {             -- a*
+            if lazy { self.*.insert(start, RE_SPLIT, size + 2, 1); } else { self.*.insert(start, RE_SPLIT, 1, size + 2); }
+            self.*.emit(RE_JUMP, 0 - size - 1, 0);
+            return;
+        }
+        if most == 0 { re->1.* = start; return; }
+
+        -- aaa, and then a* or (a(a(a)?)?)?
+        let i := 1;
+        while i < least && self.*.ok() { self.*.again(start, size); i++; }
+        if most < 0 {
+            let last := re->1.* - size;
+            self.*.times(last, 1, -1, lazy);
+            return;
+        }
+        let more := most - least;
+        if least == 0 {
+            self.*.insert(start, RE_SPLIT, 1, .(size + 1) * most);
+            i = 1;
+            while i < most && self.*.ok() { self.*.again(start, size + 1); i++; }
+            i = 0;
+            while i < most && self.*.ok() { self.*.leave(start + i * .(size + 1), .(size + 1) * .(most - i), lazy); i++; }
+            return;
+        }
+        let from := re->1.*;
+        i = 0;
+        while i < more && self.*.ok() {
+            self.*.emit(RE_SPLIT, 1, 0);
+            self.*.again(start, size);
+            i++;
+        }
+        i = 0;
+        while i < more && self.*.ok() { self.*.leave(from + i * .(size + 1), .(size + 1) * .(more - i), lazy); i++; }
+    }
+    void leave = fn(self, int at, int far, bool lazy) {
+        let re := self->5.*;
+        let code := re->0.* + at * 3;
+        if lazy { code[1] = far as uint32; code[2] = 1 as uint32; }
+        else { code[1] = 1 as uint32; code[2] = far as uint32; }
+    }
+
+    void sequence = fn(self) {
+        let re := self->5.*;
+        while self.*.ok() {
+            let c := self.*.peek();
+            if c < 0 || c == 124 || c == 41 : return;
+            let start := re->1.*;
+            self.*.atom();
+            let repeated := false;
+            while self.*.ok() {
+                c = self.*.peek();
+                let least := 0;
+                let most := -1;
+                if c == 42 {} else if c == 43 { least = 1; } else if c == 63 { most = 1; }
+                else if c == 123 {
+                    self->2.* += 1;
+                    least = self.*.number();
+                    most = least;
+                    if self.*.eat(44) { most = self.*.number(); }
+                    if least < 0 || self.*.peek() != 125 || most >= 0 && most < least { self.*.fail(); return; }
+                } else { break; }
+                if repeated { self.*.fail(); return; }
+                self->2.* += 1;
+                self.*.times(start, least, most, self.*.eat(63));
+                repeated = true;
+            }
+        }
+    }
+    void either = fn(self) {
+        let re := self->5.*;
+        let start := re->1.*;
+        self.*.sequence();
+        if self.*.ok() && self.*.eat(124) {
+            let size := re->1.* - start;
+            self.*.insert(start, RE_SPLIT, 1, size + 2);
+            let jump := re->1.*;
+            self.*.emit(RE_JUMP, 0, 0);
+            self.*.either();
+            let at := re->0.* + jump * 3;
+            at[1] = .(re->1.* - jump) as uint32;
+        }
+    }
+}
+
+-- ----------------------------------------------------------------------------- the threads
+
+bool re_word = fn(byte* text, ulong size, ulong at) {
+    if at >= size : return false;
+    let c := text[at] as uint8;
+    return c - 48 < 10 || .(c | 32) - 97 < 26 || c == 95;
+}
+
+-- One list of threads: how many, the instruction of each, where each instruction is in the list, and
+-- the places that each one saved.
+using re_list = |int, uint32*, uint32*, ulong*|;
+
+-- Put in the list the thread that is at `pc`, or the ones that it splits into. `saved` is the places
+-- that it brings. It comes back as it was.
+void re_add = fn(regex* re, re_list* list, int start, byte* text, ulong size, ulong at, ulong* saved, int slots) {
+    let pc := start;
+    while true {
+        let place := list->2.*[pc] as int;
+        if place < list->0.* { if list->1.*[place] == pc as uint32 : return; }
+        let n := list->0.*;
+        list->2.*[pc] = n as uint32;
+        list->1.*[n] = pc as uint32;
+        list->0.* += 1;
+
+        let code := re->0.* + pc * 3;
+        let x := code[1] as int32 as int;
+        switch code[0] as int {
+            case 3: {
+                re_add(re, list, pc + x, text, size, at, saved, slots);
+                pc += code[2] as int32 as int;
+            }
+            case 4: pc += x;
+            case 5: {
+                if x < slots {
+                    let old := saved[x];
+                    saved[x] = at;
+                    re_add(re, list, pc + 1, text, size, at, saved, slots);
+                    saved[x] = old;
+                    return;
+                }
+                pc += 1;
+            }
+            case 6: {
+                if at != 0 { if x == 0 || text[at - 1] != 10 : return; }
+                pc += 1;
+            }
+            case 7: {
+                if at != size { if x == 0 || text[at] != 10 : return; }
+                pc += 1;
+            }
+            case 8, 9: {
+                let before := false;
+                if at > 0 { before = re_word(text, size, at - 1); }
+                let edge := before != re_word(text, size, at);
+                if edge != .(code[0] == 8) : return;
+                pc += 1;
+            }
+            default: {
+                mem_copy(.(list->3.* + n * slots) as byte*, saved as byte*, .(slots * 8) as ulong);
+                return;
+            }
+        }
+    }
+}
+
+-- ------------------------------------------------------------------------------------ the DFA
+
+-- In the memory of the DFA: the table, RE_STATES * 256 numbers (the next state + 1 and its flags from
+-- the bit 16 on, 0 is unknown), and for each state its flags, how many threads and which.
+uint32* re_state = fn(regex* re, int state) {
+    .(re->9.*) as uint32* + RE_STATES * 256 + state * .(re->1.* + 2)
+}
+
+-- The state of the threads in `list`. A new one if it is the first time.
+int re_intern = fn(regex* re, re_list* list, int flags) {
+    -- what only jumps isn't needed, nor what comes after a match
+    let count := list->0.*;
+    let pcs := list->1.*;
+    let n := 0;
+    let i := 0;
+    let all := flags;
+    while i < count {
+        let op := re->0.*[.(pcs[i] as int) * 3] as int;
+        if op <= RE_MATCH { pcs[n] = pcs[i]; n++; }
+        if op == RE_MATCH { all = RE_CLOSED | RE_FOUND; break; }
+        i++;
+    }
+
+    let s := 0;
+    while s < re->10.* {
+        let at := re_state(re, s);
+        if at[0] == all as uint32 && at[1] == n as uint32 {
+            if mem_same(.(at + 2) as byte*, pcs as byte*, .(n * 4) as ulong) : return s;
+        }
+        s++;
+    }
+    if s == RE_STATES : return -1;
+    let at := re_state(re, s);
+    at[0] = all as uint32;
+    at[1] = n as uint32;
+    mem_copy(.(at + 2) as byte*, pcs as byte*, .(n * 4) as ulong);
+    re->10.* += 1;
+    s
+}
+
+int re_first_state = fn(regex* re, re_list* list) {
+    let none := 0 as ulong;
+    list->0.* = 0;
+    re_add(re, list, 0, re->8.*, 0 as ulong, 0 as ulong, &none, 0);
+    re_intern(re, list, RE_FRESH)
+}
+
+int re_step = fn(regex* re, re_list* list, int state, int c) {
+    let at := re_state(re, state);
+    let flags := at[0] as int;
+    let none := 0 as ulong;
+    list->0.* = 0;
+    let i := 0;
+    while i < at[1] as int {
+        let pc := at[2 + i] as int;
+        let code := re->0.* + pc * 3;
+        let x := code[1] as int;
+        let goes := false;
+        if code[0] == 0 { goes = x == c; }
+        else if code[0] == 1 { goes = .(re->2.* + x * 4)[c >> 6] >> .(.(c & 63) as uint64) & 1 == 1; }
+        if goes { re_add(re, list, pc + 1, re->8.*, 0 as ulong, 0 as ulong, &none, 0); }
+        i++;
+    }
+    let next := flags & RE_CLOSED;
+    if next == 0 {
+        if list->0.* == 0 { next = RE_FRESH; }
+        re_add(re, list, 0, re->8.*, 0 as ulong, 0 as ulong, &none, 0);
+    }
+    let to := re_intern(re, list, next);
+    if to >= 0 { let table := re->9.* as uint32*; table[state * 256 + c] = .(to + 1 + .(re_state(re, to)[0] as int) * 65536) as uint32; }
+    to
+}
+
+const RE_NO    := 0;
+const RE_YES   := 1;
+const RE_MAYBE := 2;
+
+-- If there is a match from `from` on, and a place that it doesn't start before. It is the last one
+-- where no thread was alive.
+|int, ulong| re_scan = fn(regex* re, re_list* list, byte* text, ulong size, ulong from) {
+    let table := re->9.* as uint32*;
+    let what := re->5.*;
+    let prefix := re->6.*;
+    let low := from;
+    let at := from;
+    let state := 0;
+    let times := 0;
+
+    if re->10.* == 0 { re_first_state(re, list); }
+    if .(re_state(re, 0)[0] as int) & RE_FOUND != 0 : return RE_YES, from;
+
+    while at < size {
+        if state == 0 && prefix > 0 {
+            at += mem_find(text + at, size - at, what, prefix);
+            low = at;
+            if at >= size : break;
+        }
+        let c := text[at] as uint8 as int;
+        let next := table[state * 256 + c] as int;
+        if next == 0 {
+            if re_step(re, list, state, c) < 0 {
+                -- the table is full: only the first state and this one stay
+                times++;
+                if times > 3 : return RE_MAYBE, low;
+                let old := re_state(re, state);
+                let flags := old[0] as int;
+                let n := old[1] as int;
+                mem_fill(table as byte*, 0 as byte, .(RE_STATES * 1024) as ulong);
+                re->10.* = 0;
+                re_first_state(re, list);
+                mem_copy(list->1.* as byte*, .(old + 2) as byte*, .(n * 4) as ulong);
+                list->0.* = n;
+                state = re_intern(re, list, flags);
+            }
+            continue;
+        }
+        at++;
+        state = .(next & 0xFFFF) - 1;
+        if next > 0xFFFF {
+            if next >> 16 & RE_FOUND != 0 : return RE_YES, low;
+            low = at;
+        }
+    }
+    return RE_NO, low;
+}
+
+-- ------------------------------------------------------------------------------ the search
+
+using regex_finder = |regex*, byte*, ulong, ulong, bool|;    -- the text, its size, the place, if it's over
+
+extend regex {
+    regex blank = fn() {
+        return .(alloc(.(RE_CODE * 12) as ulong)) as uint32*, 0, .(alloc(.(RE_CLASSES * 32) as ulong)) as uint64*, 0, 1,
+            nil as byte*, 0 as ulong, 0, nil as byte*, nil as byte*, 0, nil as ulong*, nil as byte*, 0 as ulong;
+    }
+
+    void compile = fn(self, byte* pattern, ulong size) {
+        let fold := false;
+        let lines := false;
+        let at := 0;
+        while .(at + 4) as ulong <= size {
+            if pattern[at] != 40 || pattern[at + 1] != 63 || pattern[at + 3] != 41 : break;
+            if pattern[at + 2] == 105 { fold = true; }
+            else if pattern[at + 2] == 109 { lines = true; }
+            else { break; }
+            at += 4;
+        }
+
+        let p := regex_parser.init(pattern, size as int, at, fold, lines, self);
+        p.either();
+        if p.peek() >= 0 { p.fail(); }
+        p.emit(RE_MATCH, 0, 0);
+        if !p.ok() { self->4.* = 1; self->1.* = 0; return; }
+
+        let code := self->0.*;
+        let n := self->1.*;
+        let simple := n <= RE_SMALL;
+        let i := 0;
+        while i < n { if code[i * 3] >= RE_START as uint32 { simple = false; } i++; }
+
+        -- what every match starts with
+        self->5.* = alloc(n as ulong);
+        i = 0;
+        while code[i * 3] == RE_SAVE as uint32 || code[i * 3] == RE_CHAR as uint32 {
+            if code[i * 3] == RE_CHAR as uint32 { self->5.*[self->6.*] = code[i * 3 + 1] as byte; self->6.* += 1; }
+            i++;
+        }
+
+        let slots := self->4.* * 2;
+        self->11.* = .(alloc(.(slots * 8) as ulong)) as ulong*;
+        self->8.* = alloc(.(.(n + 1) * slots * 16 + n * 16) as ulong);
+        if simple { self->9.* = alloc(.(RE_STATES * 1024 + RE_STATES * .(n + 2) * 4) as ulong); }
+    }
+
+    regex init = fn(byte* pattern, ulong size) { let re := regex.blank(); re.compile(pattern, size); return re; }
+    @for t in (string, heap_string, c_strz) {
+        regex init = fn($t pattern) { let re := regex.blank(); re.compile(pattern.data(), pattern.size()); return re; }
+    }
+    void deinit = fn(self) {
+        dump(self->0.*); dump(self->2.*);
+        if self->5.* != nil as byte* { dump(self->5.*); dump(self->8.*); dump(self->11.*); }
+        if self->9.* != nil as byte* { dump(self->9.*); }
+    }
+
+    -- Is the pattern right? If it isn't, nothing matches, and `error` is the byte where it went wrong.
+    bool ok = fn(self) { self->7.* == 0 }
+    int error = fn(self) { self->7.* - 1 }
+    int groups = fn(self) { self->4.* - 1 }
+
+    re_list threads = fn(self, int which) {
+        let n := self->1.*;
+        let slots := self->4.* * 2;
+        let saved := self->8.* as ulong*;
+        let numbers := .(saved + .(n + 1) * slots * 2) as uint32*;
+        return 0, numbers + n * 2 * which, numbers + n * .(2 * which + 1), saved + n * slots * which;
+    }
+
+    bool run = fn(self, byte* text, ulong size, ulong from, bool whole) {
+        if self->7.* != 0 : return false;
+        let now := self.*.threads(0);
+        let at := from;
+        if self->9.* != nil as byte* && !whole {
+            if var there, low := re_scan(self, &now, text, size, from); false {}
+            if there == RE_NO : return false;
+            at = low;
+            now = self.*.threads(0);
+        }
+        let next := self.*.threads(1);
+        let live := &now;
+        let after := &next;
+
+        let code := self->0.*;
+        let classes := self->2.*;
+        let prefix := self->6.*;
+        let slots := self->4.* * 2;
+        let best := self->11.*;
+        let saved := .(self->8.*) as ulong* + self->1.* * slots * 2;
+        let none := 0 as ulong;
+        none -= 1;
+        let i := 0;
+        while i < slots { saved[i] = none; i++; }
+        let found := false;
+        let first := at;
+
+        while true {
+            if live->0.* == 0 {
+                if found || whole && at > first : break;
+                if prefix > 0 && !whole {
+                    at += mem_find(text + at, size - at, self->5.*, prefix);
+                    if at >= size : break;
+                }
+            }
+            if !found && .(!whole || at == first) {
+                saved[0] = at;
+                re_add(self, live, 0, text, size, at, saved, slots);
+            }
+
+            let c := 0;
+            if at < size { c = text[at] as uint8 as int; }
+            after->0.* = 0;
+            i = 0;
+            while i < live->0.* {
+                let pc := live->1.*[i] as int;
+                let one := code + pc * 3;
+                let x := one[1] as int;
+                let mine := live->3.* + i * slots;
+                let goes := false;
+                switch one[0] as int {
+                    case 0: goes = x == c && at < size;
+                    case 1: goes = at < size && classes[x * 4 + .(c >> 6)] >> .(.(c & 63) as uint64) & 1 == 1;
+                    case 2: {
+                        if !whole || at == size {
+                            mem_copy(best as byte*, mine as byte*, .(slots * 8) as ulong);
+                            best[1] = at;
+                            found = true;
+                            i = live->0.*;          -- the other ones are worth less
+                        }
+                    }
+                    default: {}
+                }
+                if goes { re_add(self, after, pc + 1, text, size, at + 1, mine, slots); }
+                i++;
+            }
+            let other := live;
+            live = after;
+            after = other;
+            if at >= size : break;
+            at++;
+        }
+        if found { self->12.* = text; self->13.* = size; }
+        return found;
+    }
+
+    -- What the group took in the last match, and 0 is all of it. Empty if it wasn't used.
+    string group = fn(self, int i) {
+        if i < 0 || i >= self->4.* || self->12.* == nil as byte* : return text_at("" as byte*, 0 as ulong);
+        let from := self->11.*[i * 2];
+        let to := self->11.*[i * 2 + 1];
+        if to > self->13.* || from > to : return text_at("" as byte*, 0 as ulong);
+        return text_at(self->12.* + from, to - from);
+    }
+    bool has_group = fn(self, int i) {
+        i >= 0 && i < self->4.* && self->12.* != nil as byte* && self->11.*[i * 2 + 1] <= self->13.*
+    }
+    -- Where the last match is.
+    ulong start = fn(self) { self->11.*[0] }
+    ulong end = fn(self) { self->11.*[1] }
+
+    bool any = fn(self, byte* text, ulong size) {
+        if self->7.* != 0 : return false;
+        if self->9.* != nil as byte* {
+            let list := self.*.threads(0);
+            if var there, _low := re_scan(self, &list, text, size, 0 as ulong); false {}
+            if there != RE_MAYBE : return there == RE_YES;
+        }
+        return self.*.run(text, size, 0 as ulong, false);
+    }
+
+    @for t in (string, heap_string, c_strz) {
+        -- Is it somewhere in the text? The fastest one, but it doesn't set the groups.
+        bool matches = fn(self, $t text) { self.*.any(text.data(), text.size()) }
+        -- Is it all of the text?
+        bool matches_all = fn(self, $t text) { self.*.run(text.data(), text.size(), 0 as ulong, true) }
+        |string, bool| find = fn(self, $t text) {
+            if self.*.run(text.data(), text.size(), 0 as ulong, false) : return self.*.group(0), true;
+            return text_at("" as byte*, 0 as ulong), false;
+        }
+        -- let it := re.find_all(text); while it.next(&found) { ... }    (the groups are the ones of `found`)
+        regex_finder find_all = fn(self, $t text) { return self, text.data(), text.size(), 0 as ulong, false; }
+        ulong count_of = fn(self, $t text) {
+            let it := self.*.find_all(text);
+            let one := text_at("" as byte*, 0 as ulong);
+            let n := 0 as ulong;
+            while it.next(&one) { n++; }
+            n
+        }
+        -- Each match becomes `with`, where $1 is the first group, $0 the match and $$ a dollar.
+        @for o in (string, heap_string, c_strz) {
+            heap_string replaced = fn(self, $t text, $o with) {
+                let at := text.data();
+                let out := text_buf.init(text.size() + 1);
+                let to := with.data();
+                let n := with.size();
+                let done := 0 as ulong;
+                let one := text_at("" as byte*, 0 as ulong);
+                let it := self.*.find_all(text);
+                while it.next(&one) {
+                    out.write(at + done, self.*.start() - done);
+                    done = self.*.end();
+                    let i := 0 as ulong;
+                    while i < n {
+                        let dollar := mem_index(to + i, 36 as byte, n - i);
+                        out.write(to + i, dollar);
+                        i += dollar;
+                        if i >= n : break;
+                        let c := 0 as uint8;
+                        if i + 1 < n { c = to[i + 1] as uint8; }
+                        if c - 48 < 10 { out.push(self.*.group(c as int - 48)); i += 2; }
+                        else { out.push(36 as byte); i++; if c == 36 { i++; } }
+                    }
+                }
+                out.write(at + done, text.size() - done);
+                out.finish()
+            }
+        }
+    }
+}
+
+extend regex_finder {
+    bool next = fn(self, string* found) {
+        let at := self->3.*;
+        let size := self->2.*;
+        if self->4.* || at > size : return false;
+        let re := self->0.*;
+        if !re.*.run(self->1.*, size, at, false) { self->4.* = true; return false; }
+        found.* = re.*.group(0);
+        let to := re.*.end();
+        -- an empty match: the next one is after the letter
+        if to == re.*.start() {
+            to++;
+            while to < size && self->1.*[to] as uint8 & 0xC0 == 0x80 { to++; }
+        }
+        self->3.* = to;
+        return true;
+    }
+}

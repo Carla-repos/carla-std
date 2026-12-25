@@ -1,0 +1,197 @@
+-- Lists and maps of any type. Each one is a macro that makes the type, with its methods:
+--
+--     VEC(ints, int)                       -- outside of the functions
+--     let v := ints.init(); v.push(3); v.at(0); v.deinit();
+--
+--     MAP(ages, string, int)               -- the key has `hash` and `equals` (numbers, texts)
+--     let m := ages.init(); m.set("ana"::view(), 30);
+--     if let age, ok := m.get("ana"::view()); ok { ... }
+--     let i := 0 as ulong; while m.next(&i) { m.key(i); m.value(i); i++; }
+
+@outside {
+    ..@import("memory");
+    ..@import("mem");
+    ..@import("numbers");
+    ..@import("text");
+}
+
+our @define VEC(NAME, T) {
+    using NAME = |T*, ulong, ulong|;        -- the items, how many, how many fit
+
+    extend NAME {
+        NAME init = fn(ulong cap) {
+            let size := cap;
+            if size < 8 { size = 8 as ulong; }
+            return .(alloc(size * .(@sizeof(T) as ulong))) as T*, 0 as ulong, size;
+        }
+        NAME init = fn() { NAME.init(8 as ulong) }
+        void deinit = fn(self) { dump(self->0.* as byte*); self->1.* = 0 as ulong; self->2.* = 0 as ulong; }
+
+        ulong size = fn(self) { self->1.* }
+        bool is_empty = fn(self) { self->1.* == 0 }
+        T* items = fn(self) { self->0.* }
+        void clear = fn(self) { self->1.* = 0 as ulong; }
+
+        void reserve = fn(self, ulong more) {
+            let need := self->1.* + more;
+            if need > self->2.* {
+                let cap := self->2.* * 2;
+                if cap < need { cap = need; }
+                let bigger := alloc(cap * .(@sizeof(T) as ulong));
+                mem_copy(bigger, self->0.* as byte*, self->1.* * .(@sizeof(T) as ulong));
+                dump(self->0.* as byte*);
+                self->0.* = bigger as T*;
+                self->2.* = cap;
+            }
+        }
+
+        void push = fn(self, T item) {
+            let n := self->1.*;
+            if n == self->2.* { self.*.reserve(1 as ulong); }
+            let at := self->0.* + n;
+            at.* = item;
+            self->1.* = n + 1;
+        }
+        void push_all = fn(self, T* from, ulong count) {
+            self.*.reserve(count);
+            mem_copy(.(self->0.* + self->1.*) as byte*, from as byte*, count * .(@sizeof(T) as ulong));
+            self->1.* += count;
+        }
+        -- The last one. There has to be one, as in `at` and `set`: they don't look.
+        T pop = fn(self) { self->1.* -= 1; let at := self->0.* + self->1.*; at.* }
+        T at = fn(self, ulong i) { let at := self->0.* + i; at.* }
+        void set = fn(self, ulong i, T item) { let at := self->0.* + i; at.* = item; }
+
+        void insert = fn(self, ulong i, T item) {
+            self.*.reserve(1 as ulong);
+            let at := self->0.* + i;
+            mem_move(.(at + 1) as byte*, at as byte*, .(self->1.* - i) * .(@sizeof(T) as ulong));
+            at.* = item;
+            self->1.* += 1;
+        }
+        void remove = fn(self, ulong i) {
+            let at := self->0.* + i;
+            self->1.* -= 1;
+            mem_move(at as byte*, .(at + 1) as byte*, .(self->1.* - i) * .(@sizeof(T) as ulong));
+        }
+        -- Doesn't keep the order, but moves only one.
+        void swap_remove = fn(self, ulong i) {
+            self->1.* -= 1;
+            let at := self->0.* + i;
+            let end := self->0.* + self->1.*;
+            at.* = end.*;
+        }
+    }
+}
+
+-- A table with open addresses: an item is in the first free place from its hash on. One byte for each
+-- place says if it's used, with 7 bits of the hash, so most of the other keys aren't even compared.
+our @define MAP(NAME, K, V) {
+    using NAME = |byte*, K*, V*, ulong, ulong|;     -- the bytes, the keys, the values, how many, places
+
+    extend NAME {
+        NAME init = fn(ulong count) {
+            let cap := 16 as ulong;
+            while cap * 3 < count * 4 { cap = cap * 2; }
+            return alloc(cap), .(alloc(cap * .(@sizeof(K) as ulong))) as K*, .(alloc(cap * .(@sizeof(V) as ulong))) as V*, 0 as ulong, cap;
+        }
+        NAME init = fn() { NAME.init(0 as ulong) }
+        void deinit = fn(self) {
+            dump(self->0.*); dump(self->1.* as byte*); dump(self->2.* as byte*);
+            self->3.* = 0 as ulong; self->4.* = 0 as ulong;
+        }
+        ulong size = fn(self) { self->3.* }
+        void clear = fn(self) { mem_fill(self->0.*, 0 as byte, self->4.*); self->3.* = 0 as ulong; }
+
+        -- Where the key is, or the free place where it would be.
+        ulong place = fn(self, K k) {
+            let h := k.hash() as uint64;
+            let last := self->4.* - 1;
+            let mark := .(h >> 57 | 128) as byte;
+            let i := .(h as ulong) & last;
+            let marks := self->0.*;
+            let keys := self->1.*;
+            while true {
+                let m := marks[i];
+                if m == 0 : return i;
+                if m == mark {
+                    let one := keys + i;
+                    let other := one.*;
+                    if other.equals(k) : return i;
+                }
+                i = .(i + 1) & last;
+            }
+            return i;
+        }
+
+        bool has = fn(self, K k) { self->0.*[self.*.place(k)] != 0 }
+        |V, bool| get = fn(self, K k) {
+            let i := self.*.place(k);
+            let at := self->2.* + i;
+            return at.*, self->0.*[i] != 0;
+        }
+        -- Where its value is, to change it there. A new key starts with zeros. Valid until the next one.
+        V* slot = fn(self, K k) {
+            let i := self.*.place(k);
+            if self->0.*[i] == 0 {
+                if .(self->3.* + 1) * 4 > self->4.* * 3 {
+                    self.*.grow();
+                    i = self.*.place(k);
+                }
+                let h := k.hash() as uint64;
+                self->0.*[i] = .(h >> 57 | 128) as byte;
+                let one := self->1.* + i;
+                one.* = k;
+                mem_fill(.(self->2.* + i) as byte*, 0 as byte, @sizeof(V) as ulong);
+                self->3.* += 1;
+            }
+            return self->2.* + i;
+        }
+        void set = fn(self, K k, V v) { let at := self.*.slot(k); at.* = v; }
+
+        -- The ones after it move back, so there are never marks of what was removed.
+        bool remove = fn(self, K k) {
+            let i := self.*.place(k);
+            let marks := self->0.*;
+            if marks[i] == 0 : return false;
+            let last := self->4.* - 1;
+            let keys := self->1.*;
+            let values := self->2.*;
+            let j := i;
+            while true {
+                j = .(j + 1) & last;
+                if marks[j] == 0 : break;
+                let one := keys + j;
+                let other := one.*;
+                let home := .(other.hash() as uint64 as ulong) & last;
+                -- can it stay? only if its place is after the hole
+                if .(.(j - home) & last) >= .(.(j - i) & last) {
+                    marks[i] = marks[j];
+                    let to := keys + i; to.* = one.*;
+                    let v := values + i; let from := values + j; v.* = from.*;
+                    i = j;
+                }
+            }
+            marks[i] = 0;
+            self->3.* -= 1;
+            return true;
+        }
+
+        void grow = fn(self) {
+            let bigger := NAME.init(self->4.* * 3 / 2);
+            let i := 0 as ulong;
+            while self.*.next(&i) { bigger.set(self.*.key(i), self.*.value(i)); i++; }
+            self.*.deinit();
+            self.* = bigger;
+        }
+
+        bool next = fn(self, ulong* i) {
+            let at := i.*;
+            while at < self->4.* { if self->0.*[at] != 0 { i.* = at; return true; } at++; }
+            i.* = at;
+            return false;
+        }
+        K key = fn(self, ulong i) { let at := self->1.* + i; at.* }
+        V value = fn(self, ulong i) { let at := self->2.* + i; at.* }
+    }
+}

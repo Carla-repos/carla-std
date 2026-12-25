@@ -1,0 +1,30 @@
+-- What a type can be asked to do. A concept is checked where the function is called:
+--
+--   T largest = fn<T: Ordered>(T* items, ulong count) { ... }
+--   int f = fn<T, U>(T: Ordered a, b, U: Text name) { ... }
+--
+-- `numbers` gives `Equal`, `Ordered`, `Hashed`, `Number` and the ones of integers to every number,
+-- and `strings` gives the first three and `Text` to `string`, `heap_string` and `c_strz`. For a type
+-- of yours, an `extend` with the methods is enough.
+
+@outside { ..@import("strings"); }
+
+concept Equal   = T where (bool) T.equals(T);
+concept Ordered = T where (bool) T.equals(T) && (int) T.compare(T);
+concept Hashed  = T where (bool) T.equals(T) && (uint64) T.hash();
+
+-- Below, in the middle and above; and the smallest and the biggest of the type.
+concept Bounded = T where (T) T.lowest() && (T) T.highest();
+concept Number  = T where (T) T.min(T) && (T) T.max(T) && (T) T.clamp(T, T) && (int) T.compare(T);
+concept Signed  = T where (T) T.abs() && (int) T.sign();
+concept Integer = T where (int) T.count_ones() && (int) T.trailing_zeros() && (T) T.gcd(T);
+
+-- Unsigned integers only.
+concept Unsigned = T where (bool) T.is_power_of_two() && (T) T.next_power_of_two();
+
+concept Text      = T where (byte*) T.data && (ulong) T.size;
+concept Printable = T where (heap_string) T.to_string();
+
+-- Where bytes come from, and where they go. `read` returns 0 at the end.
+concept Reader = T where (ulong) T.read(byte*, ulong);
+concept Writer = T where (void) T.write(byte*, ulong);

@@ -1,0 +1,2 @@
+-- What `hal_esp32` and `threads` both use of the FreeRTOS of the ESP32: a name can only be declared once.
+extern void vTaskDelay = fn(uint32 ticks);
