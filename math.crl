@@ -28,6 +28,7 @@
     ..@import("text");
     ..@import("json_read");
     ..@import("mem");
+    ..@import("numbers");
 }
 
 our const PI  := 3.141592653589793238;
@@ -394,8 +395,6 @@ float64 math_root = fn(float64 x, int n) {
     $t to_radians = fn(self) { .(.(self.* as float64) * 0.01745329251994329577) as $t }
     bool is_nan = fn(self) { self.* != self.* }
     bool is_infinite = fn(self) { math_abs(self.* as float64) == math_from(0x7FF0000000000000 as uint64) }
-    bool equals = fn(self, $t other) { self.* == other }
-    int compare = fn(self, $t other) { .(self.* > other) as int - .(self.* < other) as int }
 } }
 
 -- The float nearest to the text, in the format of JSON (`-1.5e3`). `ok` only if all of it is the number.

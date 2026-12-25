@@ -1,17 +1,27 @@
--- What a type can be asked to do. A concept is checked where the function is called:
+-- What a type can be asked to do. A concept is checked where the function is called, and holds in all of it:
 --
 --   T largest = fn<T: Ordered>(T* items, ulong count) { ... }
---   int f = fn<T, U>(T: Ordered a, b, U: Text name) { ... }
+--   int f = fn<T, U>(T: Ordered + Hashed a, T b, U: Text name) { ... }
+--
+-- The function is only one, for all the types: it gets a hidden table with the methods of each `T`.
 --
 -- `numbers` gives `Equal`, `Ordered`, `Hashed`, `Number` and the ones of integers to every number,
 -- and `strings` gives the first three and `Text` to `string`, `heap_string` and `c_strz`. For a type
--- of yours, an `extend` with the methods is enough.
+-- of yours, an `extend` with the methods is enough; `extend Ordered for point { ... }` also checks that
+-- they are all there.
+-- `Any` (nothing) and `Bytes` are in `mem`.
 
-@outside { ..@import("strings"); }
+@outside {
+    ..@import("strings");
+    ..@import("mem");
+}
 
 concept Equal   = T where (bool) T.equals(T);
 concept Ordered = T where (bool) T.equals(T) && (int) T.compare(T);
 concept Hashed  = T where (bool) T.equals(T) && (uint64) T.hash();
+
+-- What can be added up, from its zero.
+concept Summed  = T where (T) T.zero() && (T) T.plus(T);
 
 -- Below, in the middle and above; and the smallest and the biggest of the type.
 concept Bounded = T where (T) T.lowest() && (T) T.highest();

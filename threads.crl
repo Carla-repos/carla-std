@@ -737,16 +737,16 @@ extend workers {
 
 -- -------------------------------------------------------------------------------- all the cores
 
-using parallel_card = |fn_ref, uint, int, int, int|;               -- function, argument, how many, at a time, the next
+using parallel_card = |fn_ref, uint, int, int, int, uint|;         -- function, argument, how many, at a time, the next, table
 void parallel_main = fn(parallel_card* all) {
     let f := all->0.*; let arg := all->1.*; let count := all->2.*; let step := all->3.*;
-    let next := all->4;
+    let next := all->4; let table := all->5.*;
     while true {
         let from := atomic! add(next, step, .monotonic);
         if from >= count { return; }
         let to := from + step;
         if to > count { to = count; }
-        fn f(arg, from, to);
+        if table == 0 { fn f(arg, from, to); } else { fn f(table, arg, from, to); }
     }
 }
 
@@ -755,16 +755,22 @@ void parallel_main = fn(parallel_card* all) {
 --
 --     void part = fn(data* d, int from, int to) { ... }
 --     parallel(n, ::part, &d);
-void parallel = fn(int count, fn_ref f, generic_ptr arg) {
+void parallel = fn(int count, fn_ref f, generic_ptr arg) { parallel_of(count, f, nil, arg); }
+
+-- The same with a `void part = fn<T: Concept>(data* d, int from, int to) { ... }`, inside of a function that has
+-- the `T`: it needs the hidden table.
+--
+--     parallel_of(n, ::part<T>, @vtable(T), &d);
+void parallel_of = fn(int count, fn_ref f, generic_ptr table, generic_ptr arg) {
     if count <= 0 { return; }
     let n := cores();
     if n > 64 { n = 64; }
     if n > count { n = count; }
     let step := count / .(n * 8);
     if step < 1 { step = 1; }
-    let place := .[uint; 6] { 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint };
+    let place := .[uint; 7] { 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint, 0 as uint };
     let all := &place as parallel_card*;
-    all->0.* = f; all->1.* = arg as uint; all->2.* = count; all->3.* = step; all->4.* = 0;
+    all->0.* = f; all->1.* = arg as uint; all->2.* = count; all->3.* = step; all->4.* = 0; all->5.* = table as uint;
 
     let own := room_for(1024 as uint) as thread*;
     let i := 0;

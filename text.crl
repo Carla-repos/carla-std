@@ -346,10 +346,17 @@ extend splitter {
 
     -- ----------------------------------------------------------------------- with a text
     @for o in (string, heap_string, c_strz) {
-        bool equals = fn(self, $o other) { memeq(self.*, other) }
+        bool equals = fn(self, $o other) {
+            let n := self.*.size();
+            if n != other.size() : return false;
+            return mem_same(self.*.data(), other.data(), n);
+        }
         int compare = fn(self, $o other) {          -- -1, 0 or 1
-            let order := memcmp(self.*, other);
-            .(order > 0) as int - .(order < 0) as int
+            let n := self.*.size(); let m := other.size();
+            let least := n; if m < n { least = m; }
+            let order := mem_order(self.*.data(), other.data(), least);
+            if order == 0 : return .(n > m) as int - .(n < m) as int;
+            return .(order > 0) as int - .(order < 0) as int;
         }
         bool equals_ignore_case = fn(self, $o other) {
             let n := self.*.size();

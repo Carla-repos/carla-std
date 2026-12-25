@@ -1,6 +1,8 @@
 -- Random numbers, quickly (xoshiro256**). The same seed gives the same numbers in every machine. They
 -- are not for passwords or keys.
 
+@outside { ..@import("mem"); }
+
 using random = |uint64, uint64, uint64, uint64|;
 
 uint64 random_mix = fn(uint64* seed) {              -- splitmix64
@@ -43,7 +45,7 @@ extend random {
     bool coin = fn(self) { self.*.next() >> 63 == 1 }
 }
 
-void shuffle = fn<T>(random* dice, T* list, ulong n) {
+void shuffle = fn<T: Any>(random* dice, T* list, ulong n) {
     let i := n;
     while i > 1 {
         let j := dice.*.below(i as uint64) as ulong;

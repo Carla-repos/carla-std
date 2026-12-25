@@ -1,7 +1,7 @@
 -- The methods of the integers. All of them have the same ones, whatever their size:
 --
 --   order     min  max  clamp  compare  equals  abs_diff  lowest  highest
---   math      pow  gcd  lcm  sqrt  log2  log10  div_ceil  is_even  is_odd
+--   math      plus  zero  pow  gcd  lcm  sqrt  log2  log10  div_ceil  is_even  is_odd
 --   bits      count_ones  leading_zeros  trailing_zeros  rotate_left  rotate_right  swap_bytes
 --             reverse_bits  bit  set_bit  clear_bit  flip_bit  size_bits
 --   overflow  add_checked  sub_checked  mul_checked  (|value, ok|)
@@ -11,7 +11,8 @@
 --
 -- The ones with a sign also have `abs`, `sign`, `is_negative` and `unsigned_abs`; the ones without it
 -- have `is_power_of_two` and `next_power_of_two`. `char`, `byte` and `uint8` have the ones of a
--- character (`is_digit`, `is_letter`, `upper`, ...). `math` has the floats.
+-- character (`is_digit`, `is_letter`, `upper`, ...). The floats have `equals`, `compare`,
+-- `plus` and `zero` here, and the rest in `math`.
 
 @outside {
     ..@import("concepts");
@@ -124,6 +125,8 @@ int bits_digits = fn(uint64 v) {
     }
     bool equals = fn(self, $t other) { self.* == other }
     int compare = fn(self, $t other) { .(self.* > other) as int - .(self.* < other) as int }
+    $t zero = fn() { 0 as $t }
+    $t plus = fn(self, $t other) { self.* + other }
     $u abs_diff = fn(self, $t other) {
         if self.* > other : return .(self.* as $u) - .(other as $u);
         return .(other as $u) - .(self.* as $u);
@@ -296,6 +299,13 @@ int bits_digits = fn(uint64 v) {
         return out;
     }
     $t sub_capped = fn(self, $t other) { if other > self.* { return 0 as $t; } self.* - other }
+} }
+
+@for t in (float64, double, float32, float) { extend $t {
+    bool equals = fn(self, $t other) { self.* == other }
+    int compare = fn(self, $t other) { .(self.* > other) as int - .(self.* < other) as int }
+    $t zero = fn() { 0.0 as $t }
+    $t plus = fn(self, $t other) { self.* + other }
 } }
 
 extend bool {

@@ -3,8 +3,7 @@
 --   memcpy(to, from, bytes)    the pointers can be of any type
 --   memcpy(to, text)           the bytes of a `string`, `heap_string` or `c_strz`
 --
--- The functions with `T` have a version for each type (see the generic functions), and all of them
--- end in one of the `mem_*`, which work on `byte*`:
+-- All of them end in one of the `mem_*`, which work on `byte*`:
 --   x86_64 and aarch64   blocks of 64 bytes (`uint512`: SSE2 on x86_64), then words of 8
 --   llvm                 plain loops, which it knows and turns into vectors or `memcpy`
 --   microcontrollers     words of the machine when both sides are aligned
@@ -208,6 +207,9 @@ ulong mem_find = fn(byte* at, ulong bytes, byte* what, ulong size) {
 
 -- ----------------------------------------------------------------------------- for any type
 
+-- Asks for nothing: every type has it.
+concept Any = T where _;
+
 -- What has bytes and knows how many: every kind of text.
 concept Bytes = T where (byte*) T.data && (ulong) T.size;
 
@@ -221,28 +223,30 @@ extend c_strz {
     ulong size = fn(self) { mem_length(self.* as byte*) }
 }
 
-void memcpy = fn<T, U>(T* to, U* from, ulong bytes) { mem_copy(to as byte*, from as byte*, bytes); }
+void memcpy = fn(generic_ptr to, generic_ptr from, ulong bytes) { mem_copy(to as byte*, from as byte*, bytes); }
 
 -- Copies a text, without a NUL, and returns its size.
-ulong memcpy = fn<T, U: Bytes>(T* to, U text) {
+ulong memcpy = fn<U: Bytes>(generic_ptr to, U text) {
     let n := text.size();
     mem_copy(to as byte*, text.data(), n);
     n
 }
 
-void memmove = fn<T, U>(T* to, U* from, ulong bytes) { mem_move(to as byte*, from as byte*, bytes); }
+void memmove = fn(generic_ptr to, generic_ptr from, ulong bytes) { mem_move(to as byte*, from as byte*, bytes); }
 
-ulong memmove = fn<T, U: Bytes>(T* to, U text) {
+ulong memmove = fn<U: Bytes>(generic_ptr to, U text) {
     let n := text.size();
     mem_move(to as byte*, text.data(), n);
     n
 }
 
-void memset = fn<T, U>(T* to, U value, ulong bytes) { mem_fill(to as byte*, value as byte, bytes); }
+@for v in (int, byte, char, uint8) {
+    void memset = fn(generic_ptr to, $v value, ulong bytes) { mem_fill(to as byte*, value as byte, bytes); }
+}
 
-void memzero = fn<T>(T* to, ulong bytes) { mem_fill(to as byte*, 0 as byte, bytes); }
+void memzero = fn(generic_ptr to, ulong bytes) { mem_fill(to as byte*, 0 as byte, bytes); }
 
-int memcmp = fn<T, U>(T* a, U* b, ulong bytes) { mem_order(a as byte*, b as byte*, bytes) }
+int memcmp = fn(generic_ptr a, generic_ptr b, ulong bytes) { mem_order(a as byte*, b as byte*, bytes) }
 
 -- Two texts of any kind, in the order of a dictionary.
 int memcmp = fn<T: Bytes, U: Bytes>(T a, U b) {
@@ -256,7 +260,7 @@ int memcmp = fn<T: Bytes, U: Bytes>(T a, U b) {
     return 1;
 }
 
-bool memeq = fn<T, U>(T* a, U* b, ulong bytes) { mem_same(a as byte*, b as byte*, bytes) }
+bool memeq = fn(generic_ptr a, generic_ptr b, ulong bytes) { mem_same(a as byte*, b as byte*, bytes) }
 
 bool memeq = fn<T: Bytes, U: Bytes>(T a, U b) {
     let n := a.size();
@@ -265,29 +269,31 @@ bool memeq = fn<T: Bytes, U: Bytes>(T a, U b) {
 }
 
 -- The address of the first `value`, or `nil`.
-T* memchr = fn<T, U>(T* at, U value, ulong bytes) {
-    let i := mem_index(at as byte*, value as byte, bytes);
-    if i == bytes : return nil as T*;
-    return .(at as byte* + i) as T*;
+@for v in (int, byte, char, uint8) {
+    T* memchr = fn<T: Any>(T* at, $v value, ulong bytes) {
+        let i := mem_index(at as byte*, value as byte, bytes);
+        if i == bytes : return nil as T*;
+        return .(at as byte* + i) as T*;
+    }
 }
 
 ulong strlen = fn<T: Bytes>(T text) { text.size() }
 
 -- `count` values, not bytes.
-void copy_items = fn<T>(T* to, T* from, ulong count) {
+void copy_items = fn<T: Any>(T* to, T* from, ulong count) {
     mem_copy(to as byte*, from as byte*, count * @sizeof(T) as ulong);
 }
 
-void move_items = fn<T>(T* to, T* from, ulong count) {
+void move_items = fn<T: Any>(T* to, T* from, ulong count) {
     mem_move(to as byte*, from as byte*, count * @sizeof(T) as ulong);
 }
 
-void fill_items = fn<T>(T* to, T value, ulong count) {
+void fill_items = fn<T: Any>(T* to, T value, ulong count) {
     let i := 0 as ulong;
     while i < count { to[i] = value; i++; }
 }
 
-void swap = fn<T>(T* a, T* b) {
+void swap = fn<T: Any>(T* a, T* b) {
     let old := a.*;
     a.* = b.*;
     b.* = old;
