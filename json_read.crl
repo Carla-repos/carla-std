@@ -262,7 +262,7 @@ bool json_read_text = fn(generic_ptr j_reader, ulong j_dst, bool j_counted) {
     }
 
     let j_start := r[0] + 1;
-    json_scan_string(j_reader);
+    _ = json_scan_string(j_reader);
     if r[3] != 0 : return false;
 
     let j_size := r[0] - 1 - j_start;
@@ -324,7 +324,7 @@ bool json_scan_number = fn(generic_ptr j_reader) {
     if json_peek(j_reader) == 46 {
         j_whole = false;
         r[0] = r[0] + 1;
-        json_scan_digits(j_reader);
+        _ = json_scan_digits(j_reader);
     }
 
     c = json_peek(j_reader);
@@ -333,7 +333,7 @@ bool json_scan_number = fn(generic_ptr j_reader) {
         r[0] = r[0] + 1;
         c = json_peek(j_reader);
         if c == 43 || c == 45 { r[0] = r[0] + 1; }
-        json_scan_digits(j_reader);
+        _ = json_scan_digits(j_reader);
     }
     return j_whole;
 }
@@ -479,7 +479,7 @@ void json_big_sub = fn(uint64* a, uint64* b, ulong n) {
 bool json_read_float = fn(generic_ptr j_reader, ulong j_dst, ulong j_size) {
     let r := j_reader as ulong*;
     let j_start := r[0];
-    json_scan_number(j_reader);
+    _ = json_scan_number(j_reader);
     if r[3] != 0 : return false;
     let j_last := r[0];
     let j_text := r[2] as uint8*;
@@ -640,7 +640,7 @@ bool json_skip = fn(generic_ptr j_reader) {
     let r := j_reader as ulong*;
     let c := json_next(j_reader);
 
-    if c == 34 { json_scan_string(j_reader); return false; }
+    if c == 34 { _ = json_scan_string(j_reader); return false; }
     if c == 116 {
         if json_word(j_reader, "true") : return false;
     }
@@ -660,15 +660,15 @@ bool json_skip = fn(generic_ptr j_reader) {
         let j_more := json_next(j_reader) != j_close;
         if !j_more { r[0] = r[0] + 1; }
         while j_more && r[3] == 0 {
-            if c == 123 { json_key(j_reader); }
-            if r[3] == 0 { json_skip(j_reader); }
+            if c == 123 { _ = json_key(j_reader); }
+            if r[3] == 0 { _ = json_skip(j_reader); }
             j_more = json_more(j_reader, j_close);
         }
         r[5] = r[5] - 1;
         return false;
     }
 
-    if c == 45 || c >= 48 && c <= 57 { json_scan_number(j_reader); return false; }
+    if c == 45 || c >= 48 && c <= 57 { _ = json_scan_number(j_reader); return false; }
     json_fail(j_reader, "expected a value");
     return r[3] == 0;
 }
@@ -734,7 +734,7 @@ bool json_read_object = fn(generic_ptr j_reader, ulong j_dst) {
     if !j_more { r[0] = r[0] + 1; }
 
     while j_more {
-        json_next(j_reader);
+        _ = json_next(j_reader);
         let j_start := r[0] + 1;
         let j_escapes := json_key(j_reader);
         if r[3] != 0 : return false;
@@ -753,12 +753,12 @@ bool json_read_object = fn(generic_ptr j_reader, ulong j_dst) {
         }
         else { j_found = json_member(j_reader, j_members, j_count, j_text + j_start, j_last - j_start); }
 
-        if j_found == 0 { json_skip(j_reader); }
+        if j_found == 0 { _ = json_skip(j_reader); }
         else {
             -- a repeated key: the last one is the one that stays
             let j_schema := r[6];
             json_clear(j_reader, j_schema, j_dst + j_found - 1, true);
-            json_read(j_reader, j_schema, j_dst + j_found - 1);
+            _ = json_read(j_reader, j_schema, j_dst + j_found - 1);
         }
         j_more = json_more(j_reader, 125 as uint8);
     }
@@ -784,13 +784,13 @@ bool json_read_list = fn(generic_ptr j_reader, ulong j_dst, bool j_tuple) {
         if j_tuple {
             r[6] = j_schema;
             let j_offset := json_count(j_reader);
-            json_count(j_reader);
+            _ = json_count(j_reader);
             let j_size := json_count(j_reader);
             let j_inner := r[6];
             j_schema = j_inner + j_size;
-            json_read(j_reader, j_inner, j_dst + j_offset);
+            _ = json_read(j_reader, j_inner, j_dst + j_offset);
         }
-        else { json_read(j_reader, j_schema, j_dst + i * j_stride); }
+        else { _ = json_read(j_reader, j_schema, j_dst + i * j_stride); }
 
         i++;
         if i < j_count {
@@ -813,11 +813,11 @@ bool json_read = fn(generic_ptr j_reader, ulong j_schema, ulong j_dst) {
 
     r[6] = j_schema;
     let j_kind := json_kind(j_reader);
-    if j_kind == 123 { json_read_object(j_reader, j_dst); }
-    else if j_kind == 40 { json_read_list(j_reader, j_dst, true); }
-    else if j_kind == 91 { json_read_list(j_reader, j_dst, false); }
-    else if j_kind == 115 { json_read_text(j_reader, j_dst, true); }
-    else if j_kind == 99 { json_read_text(j_reader, j_dst, false); }
+    if j_kind == 123 { _ = json_read_object(j_reader, j_dst); }
+    else if j_kind == 40 { _ = json_read_list(j_reader, j_dst, true); }
+    else if j_kind == 91 { _ = json_read_list(j_reader, j_dst, false); }
+    else if j_kind == 115 { _ = json_read_text(j_reader, j_dst, true); }
+    else if j_kind == 99 { _ = json_read_text(j_reader, j_dst, false); }
     else if j_kind == 98 {
         let j_to := j_dst as uint8*;
         if json_word(j_reader, "true") { j_to[0] = 1; }
@@ -827,8 +827,8 @@ bool json_read = fn(generic_ptr j_reader, ulong j_schema, ulong j_dst) {
     }
     else {
         let j_size := json_count(j_reader);
-        if j_kind == 102 { json_read_float(j_reader, j_dst, j_size); }
-        else { json_read_int(j_reader, j_dst, j_size, j_kind == 105); }
+        if j_kind == 102 { _ = json_read_float(j_reader, j_dst, j_size); }
+        else { _ = json_read_int(j_reader, j_dst, j_size, j_kind == 105); }
     }
     return r[3] == 0;
 }
@@ -841,9 +841,9 @@ extend generic_ptr {
         let j_to := r as generic_ptr;
 
         json_clear(j_to, j_schema as ulong, j_out as ulong, false);
-        json_read(j_to, j_schema as ulong, j_out as ulong);
+        _ = json_read(j_to, j_schema as ulong, j_out as ulong);
         if r[3] == 0 {
-            json_next(j_to);
+            _ = json_next(j_to);
             if r[0] < r[1] { json_fail(j_to, "there is more text after the value"); }
         }
         if r[7] != 0 { dump(r[7] as byte*); }

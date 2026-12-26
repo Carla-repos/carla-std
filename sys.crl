@@ -21,7 +21,7 @@ void write = fn(int fd, byte* data, uint size) {
 
     constexpr(runa: os == Windows and arch == x86_64) {
         ulong done = 0 as ulong;
-        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+        _ = WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
     }
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)
@@ -32,7 +32,7 @@ void write = fn(int fd, byte* data, uint size) {
 
     constexpr(runa: arch == aarch64 and os == Windows) {
         ulong done = 0 as ulong;
-        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+        _ = WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
     }
 
     constexpr(runa: arch == llvm and os == Linux and larch == x86_64)
@@ -43,7 +43,7 @@ void write = fn(int fd, byte* data, uint size) {
 
     constexpr(runa: arch == llvm and os == Windows) {
         ulong done = 0 as ulong;
-        WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
+        _ = WriteFile(GetStdHandle(-10 - fd), data, size as ulong, &done, 0 as ulong);
     }
 
     constexpr(runa: arch == llvm and os == NO_OS)
@@ -51,7 +51,7 @@ void write = fn(int fd, byte* data, uint size) {
 
     constexpr(runa: arch == xtensa_lx7) {
         uint i = 0 as uint;
-        while i < size { esp_rom_output_tx_one_char(data[i]); i++; }
+        while i < size { _ = esp_rom_output_tx_one_char(data[i]); i++; }
     }
 }
 
@@ -59,7 +59,7 @@ int read = fn(int fd, byte* buf, uint size) {
     -- a console or a pipe that ended gives an error, which is the end too
     constexpr(runa: os == Windows) {
         let done := 0 as uint32;
-        ReadFile(GetStdHandle(-10 - fd), buf, size as uint32, &done, 0 as ulong);
+        _ = ReadFile(GetStdHandle(-10 - fd), buf, size as uint32, &done, 0 as ulong);
         return done as int;
     }
 

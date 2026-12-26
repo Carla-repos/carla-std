@@ -16,8 +16,8 @@ int64 clock_ns = fn() {
     constexpr(runa: os == Windows) {
         let ticks := 0 as int64;
         let each := 1 as int64;
-        QueryPerformanceCounter(&ticks);
-        QueryPerformanceFrequency(&each);
+        _ = QueryPerformanceCounter(&ticks);
+        _ = QueryPerformanceFrequency(&each);
         -- in two parts, as ticks * 1e9 is too big
         return ticks / each * 1000000000 + ticks % each * 1000000000 / each;
     }

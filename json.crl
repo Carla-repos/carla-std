@@ -109,7 +109,7 @@ extend generic_ptr {
         let n := float_to_text(text, v, size);
         let last := text[n - 1];
 
-        if last == 110 || last == 102 { generic_ptr.json_text(writer, "null"); }
+        if last == 110 || last == 102 { _ = generic_ptr.json_text(writer, "null"); }
         else {
             let i := 0 as ulong;
             while i < n {
@@ -145,11 +145,11 @@ extend generic_ptr {
             if c == 34 || c == 92 {
                 generic_ptr.json_put(writer, 92 as byte);
                 generic_ptr.json_put(writer, text[i]);
-            } else if c == 10 { generic_ptr.json_text(writer, "\\n"); }
-            else if c == 13 { generic_ptr.json_text(writer, "\\r"); }
-            else if c == 9 { generic_ptr.json_text(writer, "\\t"); }
+            } else if c == 10 { _ = generic_ptr.json_text(writer, "\\n"); }
+            else if c == 13 { _ = generic_ptr.json_text(writer, "\\r"); }
+            else if c == 9 { _ = generic_ptr.json_text(writer, "\\t"); }
             else if c < 32 {
-                generic_ptr.json_text(writer, "\\u00");
+                _ = generic_ptr.json_text(writer, "\\u00");
                 generic_ptr.json_hex(writer, c / 16);
                 generic_ptr.json_hex(writer, c % 16);
             } else { generic_ptr.json_put(writer, text[i]); }
@@ -206,7 +206,7 @@ extend generic_ptr {
         let w_size := TEXT;
         let w_i := 0 as ulong;
         let w_last := w_text[w_size - 1];
-        if w_last == 110 || w_last == 102 { generic_ptr.json_text(writer, "null"); }
+        if w_last == 110 || w_last == 102 { _ = generic_ptr.json_text(writer, "null"); }
         else {
             while w_i < w_size { generic_ptr.json_put(writer, w_text[w_i]); w_i++; }
         }

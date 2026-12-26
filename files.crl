@@ -161,7 +161,7 @@ extend file {
     }
 
     bool ok = fn(self) { self->1.* }
-    void close = fn(self) { if self->1.* { file_close_raw(self->0.*); self->1.* = false; } }
+    void close = fn(self) { if self->1.* { _ = file_close_raw(self->0.*); self->1.* = false; } }
 
     -- How many bytes came, less than asked for only at the end.
     ulong read = fn(self, byte* to, ulong bytes) {
@@ -192,7 +192,7 @@ extend file {
         let now := self.*.position();
         if now < 0 : return -1;
         let end := self.*.seek_end();
-        self.*.seek(now);
+        _ = self.*.seek(now);
         return end;
     }
 
@@ -372,7 +372,7 @@ extend writer {
 
     void write = fn(self, byte* from, ulong bytes) {
         if bytes > self->2.* - self->3.* {
-            self.*.flush();
+            _ = self.*.flush();
             if bytes >= self->2.* {                     -- a big one doesn't need the copy
                 let to := self->0;
                 if !to.*.write(from, bytes) { self->4.* = false; }
@@ -383,7 +383,7 @@ extend writer {
         self->3.* += bytes;
     }
     void write_byte = fn(self, byte c) {
-        if self->3.* == self->2.* { self.*.flush(); }
+        if self->3.* == self->2.* { _ = self.*.flush(); }
         let at := self->1.*;
         at[self->3.*] = c;
         self->3.* += 1;

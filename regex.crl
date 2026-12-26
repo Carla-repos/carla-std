@@ -294,9 +294,9 @@ extend regex_parser {
                 if name == 100 || name == 119 || name == 115 {
                     let class := self.*.new_class();
                     if c != name {
-                        self.*.add_named(class, name);
+                        _ = self.*.add_named(class, name);
                         self.*.not_these(class);
-                    } else { self.*.add_named(class, c); }
+                    } else { _ = self.*.add_named(class, c); }
                     self.*.emit(RE_CLASS, re->3.* - 1, 0);
                     if c != name { self.*.rest_of_letter(); }
                     return;
@@ -568,7 +568,7 @@ const RE_MAYBE := 2;
     let state := 0;
     let times := 0;
 
-    if re->10.* == 0 { re_first_state(re, list); }
+    if re->10.* == 0 { _ = re_first_state(re, list); }
     if .(re_state(re, 0)[0] as int) & RE_FOUND != 0 : return RE_YES, from;
 
     while at < size {
@@ -589,7 +589,7 @@ const RE_MAYBE := 2;
                 let n := old[1] as int;
                 mem_fill(table as byte*, 0 as byte, .(RE_STATES * 1024) as ulong);
                 re->10.* = 0;
-                re_first_state(re, list);
+                _ = re_first_state(re, list);
                 mem_copy(list->1.* as byte*, .(old + 2) as byte*, .(n * 4) as ulong);
                 list->0.* = n;
                 state = re_intern(re, list, flags);

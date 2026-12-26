@@ -90,7 +90,7 @@ void dump = fn(byte *ptr) {
     }
 
     constexpr(runa: os == Windows and arch == x86_64) {
-        VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
+        _ = VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
     }
 
     constexpr(runa: arch == llvm and os == Linux and larch == x86_64) {
@@ -114,7 +114,7 @@ void dump = fn(byte *ptr) {
     }
 
     constexpr(runa: arch == llvm and os == Windows) {
-        VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
+        _ = VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
     }
 
     constexpr(runa: arch == llvm and os == NO_OS)
@@ -144,6 +144,6 @@ void dump = fn(byte *ptr) {
     }
 
     constexpr(runa: arch == aarch64 and os == Windows) {
-        VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
+        _ = VirtualFree(ptr, 0 as ulong, 0x8000 as ulong);
     }
 }

@@ -424,7 +424,7 @@ float64 math_root = fn(float64 x, int n) {
     let zero := 0 as ulong;
     let r := .[ulong; 8] { zero, bytes, at as ulong, zero, zero, zero, zero, zero };
     let out := 0.0;
-    json_read_float(&r as generic_ptr, &out as ulong, 8 as ulong);
+    _ = json_read_float(&r as generic_ptr, &out as ulong, 8 as ulong);
     if r[7] != 0 { dump(r[7] as byte*); }
     return out, r[3] == 0 && r[0] == bytes;
 }

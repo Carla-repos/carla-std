@@ -46,8 +46,8 @@ extend c_strz {
     }
 
     Ts trim = fn(self) {
-        Ts.trim_left(self);
-        Ts.trim_right(self);
+        _ = Ts.trim_left(self);
+        _ = Ts.trim_right(self);
         self.*
     }
 }
