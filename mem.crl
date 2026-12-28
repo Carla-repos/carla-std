@@ -92,7 +92,7 @@ void mem_fill = fn(byte* to, byte value, ulong bytes) {
     while i < bytes { to[i] = value; i++; }
 }
 
-bool mem_same = fn(byte* a, byte* b, ulong bytes) {
+bool mem_same_rest = fn(byte* a, byte* b, ulong bytes) {
     let i := 0 as ulong;
     constexpr(runa: arch == x86_64 or arch == aarch64) {
         while i + 32 <= bytes {
@@ -105,12 +105,22 @@ bool mem_same = fn(byte* a, byte* b, ulong bytes) {
             if .(.(a + i) as uint64*).* != .(.(b + i) as uint64*).* : return false;
             i += 8;
         }
+        -- the last 8, that can have some of the ones before
+        if bytes >= 8 { return .(.(a + .(bytes - 8)) as uint64*).* == .(.(b + .(bytes - 8)) as uint64*).*; }
     }
     while i < bytes {
         if a[i] != b[i] : return false;
         i++;
     }
     return true;
+}
+
+-- What is different almost always is at the start: this part goes where it's called
+bool mem_same = fn(byte* a, byte* b, ulong bytes) {
+    constexpr(runa: arch == x86_64 or arch == aarch64) {
+        if bytes >= 8 { if .(a as uint64*).* != .(b as uint64*).* : return false; }
+    }
+    return mem_same_rest(a, b, bytes);
 }
 
 -- Below 0, 0 or above 0, as unsigned bytes.
