@@ -23,18 +23,21 @@
 
 @outside {
     ..@import("text");
+    ..@import("mem");
 }
 
-const RE_CHAR  := 0;       -- x: the byte
-const RE_CLASS := 1;       -- x: which class
-const RE_MATCH := 2;
-const RE_SPLIT := 3;       -- x: where first, y: where then, from here
-const RE_JUMP  := 4;       -- x
-const RE_SAVE  := 5;       -- x: the slot
-const RE_START := 6;       -- the four below look at the place, x: 1 for lines
-const RE_END   := 7;
-const RE_EDGE  := 8;
-const RE_INNER := 9;
+using regex_op = enum {
+    char,           -- x: the byte
+    class,          -- x: which class
+    match,
+    split,          -- x: where first, y: where then, from here
+    jump,           -- x
+    save,           -- x: the slot
+    start,          -- the four below look at the place, x: 1 for lines
+    end,
+    edge,
+    inner,
+};
 
 const RE_CODE    := 16384;  -- instructions
 const RE_CLASSES := 1024;
@@ -44,7 +47,8 @@ const RE_DEPTH   := 200;    -- groups inside of groups
 
 const RE_FRESH  := 1;       -- flags of a state of the DFA: nothing has started yet,
 const RE_CLOSED := 2;       -- there was a match, so nothing else starts,
-const RE_FOUND  := 4;       -- there is a match here
+const RE_FOUND  := 4;       -- there is a match here,
+const RE_DEAD   := 8;       -- and there can't be another one
 
 using regex = |
     uint32*,        -- 0  the program, 3 numbers each
@@ -60,7 +64,9 @@ using regex = |
     int,            -- 10 how many states it has
     ulong*,         -- 11 the places of the last match
     byte*,          -- 12 the text of it
-    ulong           -- 13
+    ulong,          -- 13
+    byte_set*,      -- 14 the bytes that a match can start with (or some more), or nil if it can be any
+    int             -- 15 the state of the DFA where a match starts here and nowhere else, or -1
 |;
 
 -- ---------------------------------------------------------------------------- the pattern
@@ -81,7 +87,7 @@ extend regex_parser {
     bool ok = fn(self) { let re := self->5.*; re->7.* == 0 }
     void fail = fn(self) { let re := self->5.*; if re->7.* == 0 { re->7.* = self->2.* + 1; } }
 
-    void emit = fn(self, int op, int x, int y) {
+    void emit = fn(self, regex_op op, int x, int y) {
         let re := self->5.*;
         if re->1.* >= RE_CODE - 1 { self.*.fail(); return; }
         let at := re->0.* + re->1.* * 3;
@@ -89,7 +95,7 @@ extend regex_parser {
         re->1.* += 1;
     }
     -- The jumps count from where they are, so a piece can be moved or copied as it is.
-    void insert = fn(self, int where, int op, int x, int y) {
+    void insert = fn(self, int where, regex_op op, int x, int y) {
         self.*.emit(op, x, y);
         if !self.*.ok() : return;
         let re := self->5.*;
@@ -144,9 +150,9 @@ extend regex_parser {
         let class := self.*.new_class();
         self.*.add_range(class, 128, 191);
         let re := self->5.*;
-        self.*.emit(RE_SPLIT, 1, 3);
-        self.*.emit(RE_CLASS, re->3.* - 1, 0);
-        self.*.emit(RE_JUMP, -2, 0);
+        self.*.emit(.split, 1, 3);
+        self.*.emit(.class, re->3.* - 1, 0);
+        self.*.emit(.jump, -2, 0);
     }
     void not_these = fn(self, uint64* class) {
         class[0] = !class[0]; class[1] = !class[1];
@@ -189,8 +195,8 @@ extend regex_parser {
             let class := self.*.new_class();
             self.*.add_range(class, low, low); self.*.add_range(class, low - 32, low - 32);
             let re := self->5.*;
-            self.*.emit(RE_CLASS, re->3.* - 1, 0);
-        } else { self.*.emit(RE_CHAR, c, 0); }
+            self.*.emit(.class, re->3.* - 1, 0);
+        } else { self.*.emit(.char, c, 0); }
     }
 
     void class = fn(self) {
@@ -213,10 +219,10 @@ extend regex_parser {
                 -- one more alternative, before the others
                 let n := 0;
                 let at := re->1.*;
-                self.*.emit(RE_CHAR, c, 0);
-                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(RE_CHAR, self.*.take(), 0); n++; }
-                self.*.insert(at, RE_SPLIT, 1, n + 3);
-                self.*.emit(RE_JUMP, 0, 0);
+                self.*.emit(.char, c, 0);
+                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(.char, self.*.take(), 0); n++; }
+                self.*.insert(at, .split, 1, n + 3);
+                self.*.emit(.jump, 0, 0);
                 wide++;
                 if self.*.peek() == 45 { self.*.fail(); return; }
                 continue;
@@ -244,14 +250,14 @@ extend regex_parser {
             bits[1] = bits[1] | .(letters << shift) | .(letters >> shift);
         }
         if not { self.*.not_these(bits); }
-        self.*.emit(RE_CLASS, which, 0);
+        self.*.emit(.class, which, 0);
         if not { self.*.rest_of_letter(); }
 
         -- the jumps of the letters go to the end
         let i := start;
         while i < re->1.* {
             let at := re->0.* + i * 3;
-            if wide > 0 && at[0] == RE_JUMP as uint32 && at[1] == 0 { at[1] = .(re->1.* - i) as uint32; }
+            if wide > 0 && at[0] == regex_op.jump as uint32 && at[1] == 0 { at[1] = .(re->1.* - i) as uint32; }
             i++;
         }
     }
@@ -268,28 +274,28 @@ extend regex_parser {
                     kept = false;
                 }
                 let group := re->4.*;
-                if kept { re->4.* += 1; self.*.emit(RE_SAVE, group * 2, 0); }
+                if kept { re->4.* += 1; self.*.emit(.save, group * 2, 0); }
                 self->6.* += 1;
                 if self->6.* > RE_DEPTH { self.*.fail(); return; }
                 self.*.either();
                 self->6.* -= 1;
                 if !self.*.eat(41) { self.*.fail(); return; }
-                if kept { self.*.emit(RE_SAVE, group * 2 + 1, 0); }
+                if kept { self.*.emit(.save, group * 2 + 1, 0); }
             }
             case 91: self.*.class();
             case 46: {
                 let class := self.*.new_class();
                 self.*.add_range(class, 10, 10);
                 self.*.not_these(class);
-                self.*.emit(RE_CLASS, re->3.* - 1, 0);
+                self.*.emit(.class, re->3.* - 1, 0);
                 self.*.rest_of_letter();
             }
-            case 94: self.*.emit(RE_START, self->4.* as int, 0);
-            case 36: self.*.emit(RE_END, self->4.* as int, 0);
+            case 94: self.*.emit(.start, self->4.* as int, 0);
+            case 36: self.*.emit(.end, self->4.* as int, 0);
             case 92: {
                 c = self.*.take();
-                if c == 98 { self.*.emit(RE_EDGE, 0, 0); return; }
-                if c == 66 { self.*.emit(RE_INNER, 0, 0); return; }
+                if c == 98 { self.*.emit(.edge, 0, 0); return; }
+                if c == 66 { self.*.emit(.inner, 0, 0); return; }
                 let name := c | 32;
                 if name == 100 || name == 119 || name == 115 {
                     let class := self.*.new_class();
@@ -297,7 +303,7 @@ extend regex_parser {
                         _ = self.*.add_named(class, name);
                         self.*.not_these(class);
                     } else { _ = self.*.add_named(class, c); }
-                    self.*.emit(RE_CLASS, re->3.* - 1, 0);
+                    self.*.emit(.class, re->3.* - 1, 0);
                     if c != name { self.*.rest_of_letter(); }
                     return;
                 }
@@ -306,8 +312,8 @@ extend regex_parser {
             case 42, 43, 63: self.*.fail();     -- nothing to repeat
             default: {
                 if c < 192 { self.*.letter(c); return; }
-                self.*.emit(RE_CHAR, c, 0);     -- a letter is one thing for what repeats it
-                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(RE_CHAR, self.*.take(), 0); }
+                self.*.emit(.char, c, 0);     -- a letter is one thing for what repeats it
+                while self.*.peek() >= 128 && self.*.peek() < 192 { self.*.emit(.char, self.*.take(), 0); }
             }
         }
     }
@@ -328,12 +334,12 @@ extend regex_parser {
         let re := self->5.*;
         let size := re->1.* - start;
         if least == 1 && most < 0 {             -- a+
-            if lazy { self.*.emit(RE_SPLIT, 1, 0 - size); } else { self.*.emit(RE_SPLIT, 0 - size, 1); }
+            if lazy { self.*.emit(.split, 1, 0 - size); } else { self.*.emit(.split, 0 - size, 1); }
             return;
         }
         if least == 0 && most < 0 {             -- a*
-            if lazy { self.*.insert(start, RE_SPLIT, size + 2, 1); } else { self.*.insert(start, RE_SPLIT, 1, size + 2); }
-            self.*.emit(RE_JUMP, 0 - size - 1, 0);
+            if lazy { self.*.insert(start, .split, size + 2, 1); } else { self.*.insert(start, .split, 1, size + 2); }
+            self.*.emit(.jump, 0 - size - 1, 0);
             return;
         }
         if most == 0 { re->1.* = start; return; }
@@ -348,7 +354,7 @@ extend regex_parser {
         }
         let more := most - least;
         if least == 0 {
-            self.*.insert(start, RE_SPLIT, 1, .(size + 1) * most);
+            self.*.insert(start, .split, 1, .(size + 1) * most);
             i = 1;
             while i < most && self.*.ok() { self.*.again(start, size + 1); i++; }
             i = 0;
@@ -358,7 +364,7 @@ extend regex_parser {
         let from := re->1.*;
         i = 0;
         while i < more && self.*.ok() {
-            self.*.emit(RE_SPLIT, 1, 0);
+            self.*.emit(.split, 1, 0);
             self.*.again(start, size);
             i++;
         }
@@ -405,9 +411,9 @@ extend regex_parser {
         self.*.sequence();
         if self.*.ok() && self.*.eat(124) {
             let size := re->1.* - start;
-            self.*.insert(start, RE_SPLIT, 1, size + 2);
+            self.*.insert(start, .split, 1, size + 2);
             let jump := re->1.*;
-            self.*.emit(RE_JUMP, 0, 0);
+            self.*.emit(.jump, 0, 0);
             self.*.either();
             let at := re->0.* + jump * 3;
             at[1] = .(re->1.* - jump) as uint32;
@@ -441,13 +447,14 @@ void re_add = fn(regex* re, re_list* list, int start, byte* text, ulong size, ul
 
         let code := re->0.* + pc * 3;
         let x := code[1] as int32 as int;
-        switch code[0] as int {
-            case 3: {
+        let op := code[0] as regex_op;
+        switch op {
+            case .split: {
                 re_add(re, list, pc + x, text, size, at, saved, slots);
                 pc += code[2] as int32 as int;
             }
-            case 4: pc += x;
-            case 5: {
+            case .jump: pc += x;
+            case .save: {
                 if x < slots {
                     let old := saved[x];
                     saved[x] = at;
@@ -457,19 +464,19 @@ void re_add = fn(regex* re, re_list* list, int start, byte* text, ulong size, ul
                 }
                 pc += 1;
             }
-            case 6: {
+            case .start: {
                 if at != 0 { if x == 0 || text[at - 1] != 10 : return; }
                 pc += 1;
             }
-            case 7: {
+            case .end: {
                 if at != size { if x == 0 || text[at] != 10 : return; }
                 pc += 1;
             }
-            case 8, 9: {
+            case .edge, .inner: {
                 let before := false;
                 if at > 0 { before = re_word(text, size, at - 1); }
                 let edge := before != re_word(text, size, at);
-                if edge != .(code[0] == 8) : return;
+                if edge != .(op == .edge) : return;
                 pc += 1;
             }
             default: {
@@ -497,9 +504,9 @@ int re_intern = fn(regex* re, re_list* list, int flags) {
     let i := 0;
     let all := flags;
     while i < count {
-        let op := re->0.*[.(pcs[i] as int) * 3] as int;
-        if op <= RE_MATCH { pcs[n] = pcs[i]; n++; }
-        if op == RE_MATCH { all = RE_CLOSED | RE_FOUND; break; }
+        let op := re->0.*[.(pcs[i] as int) * 3] as regex_op;
+        if op <= .match { pcs[n] = pcs[i]; n++; }
+        if op == .match { all = RE_CLOSED | RE_FOUND; break; }
         i++;
     }
 
@@ -538,8 +545,9 @@ int re_step = fn(regex* re, re_list* list, int state, int c) {
         let code := re->0.* + pc * 3;
         let x := code[1] as int;
         let goes := false;
-        if code[0] == 0 { goes = x == c; }
-        else if code[0] == 1 { goes = .(re->2.* + x * 4)[c >> 6] >> .(.(c & 63) as uint64) & 1 == 1; }
+        let op := code[0] as regex_op;
+        if op == .char { goes = x == c; }
+        else if op == .class { goes = .(re->2.* + x * 4)[c >> 6] >> .(.(c & 63) as uint64) & 1 == 1; }
         if goes { re_add(re, list, pc + 1, re->8.*, 0 as ulong, 0 as ulong, &none, 0); }
         i++;
     }
@@ -548,33 +556,76 @@ int re_step = fn(regex* re, re_list* list, int state, int c) {
         if list->0.* == 0 { next = RE_FRESH; }
         re_add(re, list, 0, re->8.*, 0 as ulong, 0 as ulong, &none, 0);
     }
+    let dead := 0;
+    if next == RE_CLOSED && list->0.* == 0 { dead = RE_DEAD; }
     let to := re_intern(re, list, next);
-    if to >= 0 { let table := re->9.* as uint32*; table[state * 256 + c] = .(to + 1 + .(re_state(re, to)[0] as int) * 65536) as uint32; }
+    if to >= 0 { let table := re->9.* as uint32*; table[state * 256 + c] = .(to + 1 + .(.(re_state(re, to)[0] as int) + dead) * 65536) as uint32; }
     to
 }
 
-const RE_NO    := 0;
-const RE_YES   := 1;
-const RE_MAYBE := 2;
+using regex_there = enum { no, yes, maybe };        -- `maybe`: the table was too small to know
+
+-- The next place where a match can start
+ulong re_skip = fn(byte_set* starts, byte* text, ulong at, ulong size) {
+    if at < size && !starts.*.has(text[at] as uint8) { return at + mem_index_set(text + at, starts, size - at); }
+    return at;
+}
+
+-- The match that starts exactly at `from`, and where it ends. `maybe`: the table is full.
+|regex_there, ulong| re_exact = fn(regex* re, re_list* list, byte* text, ulong size, ulong from) {
+    let table := re->9.* as uint32*;
+    let none := 0 as ulong;
+    let state := re->15.*;
+    if state < 0 {
+        list->0.* = 0;
+        re_add(re, list, 0, re->8.*, 0 as ulong, 0 as ulong, &none, 0);
+        state = re_intern(re, list, RE_CLOSED);
+        if state < 0 : return regex_there.maybe, from;
+        re->15.* = state;
+    }
+    let there := regex_there.no;
+    let end := from;
+    if .(re_state(re, state)[0] as int) & RE_FOUND != 0 { there = .yes; }
+    let at := from;
+    while at < size {
+        let c := text[at] as uint8 as int;
+        let next := table[state * 256 + c] as int;
+        if next == 0 {
+            if re_step(re, list, state, c) < 0 : return regex_there.maybe, from;
+            continue;
+        }
+        at++;
+        state = .(next & 0xFFFF) - 1;
+        if .(next >> 16) & RE_FOUND != 0 { there = .yes; end = at; }
+        if .(next >> 16) & RE_DEAD != 0 : break;
+    }
+    return there, end;
+}
 
 -- If there is a match from `from` on, and a place that it doesn't start before. It is the last one
 -- where no thread was alive.
-|int, ulong| re_scan = fn(regex* re, re_list* list, byte* text, ulong size, ulong from) {
+|regex_there, ulong| re_scan = fn(regex* re, re_list* list, byte* text, ulong size, ulong from) {
     let table := re->9.* as uint32*;
     let what := re->5.*;
     let prefix := re->6.*;
+    let starts := re->14.*;
+    let quiet := from - 1;               -- the last place where nothing had started
     let low := from;
     let at := from;
     let state := 0;
     let times := 0;
 
     if re->10.* == 0 { _ = re_first_state(re, list); }
-    if .(re_state(re, 0)[0] as int) & RE_FOUND != 0 : return RE_YES, from;
+    if .(re_state(re, 0)[0] as int) & RE_FOUND != 0 : return regex_there.yes, from;
 
     while at < size {
-        if state == 0 && prefix > 0 {
-            at += mem_find(text + at, size - at, what, prefix);
-            low = at;
+        if state == 0 {
+            if prefix > 0 { at += mem_find(text + at, size - at, what, prefix); low = at; }
+            -- the last byte didn't start anything: what comes after it is of the same kind more often than not
+            else if starts != nil as byte_set* {
+                if quiet + 1 == at { at = re_skip(starts, text, at, size); low = at; }
+                quiet = at;
+            }
             if at >= size : break;
         }
         let c := text[at] as uint8 as int;
@@ -583,12 +634,13 @@ const RE_MAYBE := 2;
             if re_step(re, list, state, c) < 0 {
                 -- the table is full: only the first state and this one stay
                 times++;
-                if times > 3 : return RE_MAYBE, low;
+                if times > 3 : return regex_there.maybe, low;
                 let old := re_state(re, state);
                 let flags := old[0] as int;
                 let n := old[1] as int;
                 mem_fill(table as byte*, 0 as byte, .(RE_STATES * 1024) as ulong);
                 re->10.* = 0;
+                re->15.* = -1;
                 _ = re_first_state(re, list);
                 mem_copy(list->1.* as byte*, .(old + 2) as byte*, .(n * 4) as ulong);
                 list->0.* = n;
@@ -599,21 +651,97 @@ const RE_MAYBE := 2;
         at++;
         state = .(next & 0xFFFF) - 1;
         if next > 0xFFFF {
-            if next >> 16 & RE_FOUND != 0 : return RE_YES, low;
+            if next >> 16 & RE_FOUND != 0 : return regex_there.yes, low;
             low = at;
         }
     }
-    return RE_NO, low;
+    return regex_there.no, low;
 }
 
 -- ------------------------------------------------------------------------------ the search
+
+-- What a match can start with, in up to 4 ranges: with more, the ones that are near are joined, and that gives some
+-- bytes that don't start anything. Nil if it's almost any byte, or if a match can be empty.
+byte_set* re_starts = fn(regex* re) {
+    let code := re->0.*;
+    let n := re->1.*;
+    let memory := alloc(.(n * 8 + 32) as ulong);        -- zeros: the bits of the 256 bytes, the seen ones and the ones to see
+    let bits := memory as uint64*;
+    let seen := .(memory + 32) as uint32*;
+    let queue := seen + n;
+    let first := 0;
+    let last := 1;
+    let empty := false;
+    queue[0] = 0; seen[0] = 1;
+    while first < last {
+        let pc := queue[first] as int;
+        first++;
+        let one := code + pc * 3;
+        let x := one[1] as int32 as int;
+        let to := pc + 1;
+        let other := -1;
+        switch one[0] as regex_op {
+            case .char: { bits[x >> 6] = bits[x >> 6] | .(1 as uint64 << .(x & 63) as uint64); to = -1; }
+            case .class: {
+                let class := re->2.* + x * 4;
+                @for k in (0, 1, 2, 3) { bits[$k] = bits[$k] | class[$k]; }
+                to = -1;
+            }
+            case .match: { empty = true; to = -1; }
+            case .split: { to = pc + x; other = pc + one[2] as int32 as int; }
+            case .jump: to = pc + x;
+            default: {}             -- it only looks at the place, and with less conditions there is only more
+        }
+        if to >= 0 { if seen[to] == 0 { seen[to] = 1; queue[last] = to as uint32; last++; } }
+        if other >= 0 { if seen[other] == 0 { seen[other] = 1; queue[last] = other as uint32; last++; } }
+    }
+
+    let from := .[int; 129] { :: };
+    let until := .[int; 129] { :: };
+    let ranges := 0;
+    let c := 0;
+    let all := 0;
+    while c < 256 && !empty {
+        if .(bits[c >> 6] >> .(c & 63) as uint64) & 1 == 1 {
+            let start := c;
+            while c < 256 && .(bits[c >> 6] >> .(c & 63) as uint64) & 1 == 1 { c++; }
+            from[ranges] = start; until[ranges] = c - 1;
+            all += c - start;
+            ranges++;
+        }
+        c++;
+    }
+    dump(memory);
+    while ranges > 4 {
+        let least := 256;
+        let which := 0;
+        let i := 0;
+        while i < ranges - 1 {
+            let gap := from[i + 1] - until[i];
+            if gap < least { least = gap; which = i; }
+            i++;
+        }
+        until[which] = until[which + 1];
+        all += least - 1;
+        i = which + 1;
+        while i < ranges - 1 { from[i] = from[i + 1]; until[i] = until[i + 1]; i++; }
+        ranges -= 1;
+    }
+    if empty || ranges == 0 || all > 160 : return nil as byte_set*;
+
+    let set := alloc(128) as byte_set*;
+    set.*.start(from[0] as uint8, until[0] as uint8);
+    let i := 1;
+    while i < ranges { set.*.range(i, from[i] as uint8, until[i] as uint8); i++; }
+    return set;
+}
 
 using regex_finder = |regex*, byte*, ulong, ulong, bool|;    -- the text, its size, the place, if it's over
 
 extend regex {
     regex blank = fn() {
         return .(alloc(.(RE_CODE * 12) as ulong)) as uint32*, 0, .(alloc(.(RE_CLASSES * 32) as ulong)) as uint64*, 0, 1,
-            nil as byte*, 0 as ulong, 0, nil as byte*, nil as byte*, 0, nil as ulong*, nil as byte*, 0 as ulong;
+            nil as byte*, 0 as ulong, 0, nil as byte*, nil as byte*, 0, nil as ulong*, nil as byte*, 0 as ulong, nil as byte_set*, -1;
     }
 
     void compile = fn(self, byte* pattern, ulong size) {
@@ -631,22 +759,24 @@ extend regex {
         let p := regex_parser.init(pattern, size as int, at, fold, lines, self);
         p.either();
         if p.peek() >= 0 { p.fail(); }
-        p.emit(RE_MATCH, 0, 0);
+        p.emit(.match, 0, 0);
         if !p.ok() { self->4.* = 1; self->1.* = 0; return; }
 
         let code := self->0.*;
         let n := self->1.*;
         let simple := n <= RE_SMALL;
         let i := 0;
-        while i < n { if code[i * 3] >= RE_START as uint32 { simple = false; } i++; }
+        while i < n { if code[i * 3] >= regex_op.start as uint32 { simple = false; } i++; }
 
         -- what every match starts with
         self->5.* = alloc(n as ulong);
         i = 0;
-        while code[i * 3] == RE_SAVE as uint32 || code[i * 3] == RE_CHAR as uint32 {
-            if code[i * 3] == RE_CHAR as uint32 { self->5.*[self->6.*] = code[i * 3 + 1] as byte; self->6.* += 1; }
+        while code[i * 3] == regex_op.save as uint32 || code[i * 3] == regex_op.char as uint32 {
+            if code[i * 3] == regex_op.char as uint32 { self->5.*[self->6.*] = code[i * 3 + 1] as byte; self->6.* += 1; }
             i++;
         }
+
+        self->14.* = re_starts(self);
 
         let slots := self->4.* * 2;
         self->11.* = .(alloc(.(slots * 8) as ulong)) as ulong*;
@@ -662,6 +792,7 @@ extend regex {
         dump(self->0.*); dump(self->2.*);
         if self->5.* != nil as byte* { dump(self->5.*); dump(self->8.*); dump(self->11.*); }
         if self->9.* != nil as byte* { dump(self->9.*); }
+        if self->14.* != nil as byte_set* { dump(self->14.* as byte*); }
     }
 
     -- Is the pattern right? If it isn't, nothing matches, and `error` is the byte where it went wrong.
@@ -679,12 +810,36 @@ extend regex {
 
     bool run = fn(self, byte* text, ulong size, ulong from, bool whole) {
         if self->7.* != 0 : return false;
-        let now := self.*.threads(0);
         let at := from;
+        -- only a text, without anything else
+        if self->6.* > 0 && self->6.* as int + 1 == self->1.* && !whole {
+            at += mem_find(text + at, size - at, self->5.*, self->6.*);
+            if at >= size : return false;
+            self->11.*[0] = at; self->11.*[1] = at + self->6.*;
+            self->12.* = text; self->13.* = size;
+            return true;
+        }
+        let now := self.*.threads(0);
         if self->9.* != nil as byte* && !whole {
             if var there, low := re_scan(self, &now, text, size, from); false {}
-            if there == RE_NO : return false;
+            if there == .no : return false;
             at = low;
+            -- without groups, the DFA knows where it starts and where it ends. A few tries: the first ones can be
+            -- of what looked like a match and wasn't
+            let tries := 0;
+            while there == .yes && self->4.* == 1 && tries < 8 && at <= size {
+                if var here, end := re_exact(self, &now, text, size, at); true {
+                    if here == .maybe : break;
+                    if here == .yes {
+                        self->11.*[0] = at; self->11.*[1] = end;
+                        self->12.* = text; self->13.* = size;
+                        return true;
+                    }
+                }
+                at++;
+                if self->14.* != nil as byte_set* { at = re_skip(self->14.*, text, at, size); }
+                tries++;
+            }
             now = self.*.threads(0);
         }
         let next := self.*.threads(1);
@@ -694,6 +849,7 @@ extend regex {
         let code := self->0.*;
         let classes := self->2.*;
         let prefix := self->6.*;
+        let starts := self->14.*;
         let slots := self->4.* * 2;
         let best := self->11.*;
         let saved := .(self->8.*) as ulong* + self->1.* * slots * 2;
@@ -707,9 +863,9 @@ extend regex {
         while true {
             if live->0.* == 0 {
                 if found || whole && at > first : break;
-                if prefix > 0 && !whole {
-                    at += mem_find(text + at, size - at, self->5.*, prefix);
-                    if at >= size : break;
+                if !whole {
+                    if prefix > 0 { at += mem_find(text + at, size - at, self->5.*, prefix); if at >= size : break; }
+                    else if starts != nil as byte_set* { at = re_skip(starts, text, at, size); if at >= size : break; }
                 }
             }
             if !found && .(!whole || at == first) {
@@ -727,10 +883,10 @@ extend regex {
                 let x := one[1] as int;
                 let mine := live->3.* + i * slots;
                 let goes := false;
-                switch one[0] as int {
-                    case 0: goes = x == c && at < size;
-                    case 1: goes = at < size && classes[x * 4 + .(c >> 6)] >> .(.(c & 63) as uint64) & 1 == 1;
-                    case 2: {
+                switch one[0] as regex_op {
+                    case .char: goes = x == c && at < size;
+                    case .class: goes = at < size && classes[x * 4 + .(c >> 6)] >> .(.(c & 63) as uint64) & 1 == 1;
+                    case .match: {
                         if !whole || at == size {
                             mem_copy(best as byte*, mine as byte*, .(slots * 8) as ulong);
                             best[1] = at;
@@ -773,7 +929,7 @@ extend regex {
         if self->9.* != nil as byte* {
             let list := self.*.threads(0);
             if var there, _low := re_scan(self, &list, text, size, 0 as ulong); false {}
-            if there != RE_MAYBE : return there == RE_YES;
+            if there != .maybe : return there == .yes;
         }
         return self.*.run(text, size, 0 as ulong, false);
     }

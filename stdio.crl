@@ -452,6 +452,11 @@ void out_until_mark = fn(out_buff out, byte* ptr, ulong size, ulong* i) {
 -- `%:#`: a value as Carla writes it. The compiler leaves how each type looks after the NUL of its
 -- name (`src/compiler/builtin/pretty.rs` says what the text has), only in a program with a `%:#`.
 constexpr(runa: pretty == 1) {
+    -- The letters of that text
+    using shape_op = enum {
+        over = 0, list = 91, boolean = 98, c_text = 99, widened = 100, decimal = 102, signed = 105, pointer = 112, string = 115, text = 116, unsigned = 117,
+    };
+
     ulong pretty_number = fn(byte* shape, ulong* i) {
         let v := 0 as ulong;
         while shape[i.*] != 59 {
@@ -541,10 +546,10 @@ constexpr(runa: pretty == 1) {
     }
 
     constexpr(runa: wide == 1) {
-        void pretty_wide = fn(out_buff out, uint64* p, ulong size, int op) {
+        void pretty_wide = fn(out_buff out, uint64* p, ulong size, shape_op op) {
             let w_text := alloc(640);
-            if op == 102 { out_put(out, w_text, wide_float_text(w_text, p, size)); }
-            else { out_put(out, w_text, wide_int_text(w_text, p, size, op == 105)); }
+            if op == .decimal { out_put(out, w_text, wide_float_text(w_text, p, size)); }
+            else { out_put(out, w_text, wide_int_text(w_text, p, size, op == .signed)); }
             dump(w_text);
         }
     }
@@ -553,14 +558,14 @@ constexpr(runa: pretty == 1) {
     void pretty_run = fn(out_buff out, byte* shape, ulong from, ulong end, byte* base) {
         let i := from;
         while i < end && shape[i] != 0 {
-            let op := shape[i] as int;
+            let op := shape[i] as shape_op;
             i++;
             let n := pretty_number(shape, &i);
 
-            if op == 116 {                                      -- t: a text
+            if op == .text {
                 out_put(out, shape + i, n);
                 i = i + n;
-            } else if op == 91 {                                -- [: an array
+            } else if op == .list {
                 let stride := pretty_number(shape, &i);
                 let at := pretty_number(shape, &i);
                 let spaces := pretty_number(shape, &i);
@@ -580,15 +585,15 @@ constexpr(runa: pretty == 1) {
                     k++;
                 }
                 i = i + len;
-            } else if op == 98 {                                -- b: a bool
+            } else if op == .boolean {
                 let b := .(base + n) as uint8*;
                 if b[0] != 0 { out_put(out, "true" as byte*, 4 as ulong); }
                 else { out_put(out, "false" as byte*, 5 as ulong); }
-            } else if op == 115 {                               -- s: a string
+            } else if op == .string {
                 if var size, text := .(.(base + n) as string*).*; false {}
                 if text as ulong == 0 { pretty_pointer(out, 0 as uint64); }
                 else { pretty_quoted(out, text as byte*, size); }
-            } else if op == 99 {                                -- c: a c_strz
+            } else if op == .c_text {
                 let z := .(.(base + n) as byte**).*;
                 if z as ulong == 0 { pretty_pointer(out, 0 as uint64); }
                 else {
@@ -596,19 +601,19 @@ constexpr(runa: pretty == 1) {
                     while z[z_size] != 0 { z_size++; }
                     pretty_quoted(out, z, z_size);
                 }
-            } else if op == 112 {                               -- p: a pointer
+            } else if op == .pointer {
                 let address := .(.(base + n) as byte**).*;
                 pretty_pointer(out, address as uint64);
             } else {                                            -- a number: its size and where it is
                 let place := base + pretty_number(shape, &i);
                 constexpr(runa: wide == 1) {
-                    if n > 8 { pretty_wide(out, place as uint64*, n, op); op = 0; }
+                    if n > 8 { pretty_wide(out, place as uint64*, n, op); op = .over; }
                 }
-                if op == 105 { pretty_int(out, place, n, true); }
-                if op == 117 { pretty_int(out, place, n, false); }
+                if op == .signed { pretty_int(out, place, n, true); }
+                if op == .unsigned { pretty_int(out, place, n, false); }
                 constexpr(runa: floats == 1) {
-                    if op == 102 { pretty_float(out, place, n); }
-                    if op == 100 { pretty_dyn_float(out, place, n); }
+                    if op == .decimal { pretty_float(out, place, n); }
+                    if op == .widened { pretty_dyn_float(out, place, n); }
                 }
             }
         }

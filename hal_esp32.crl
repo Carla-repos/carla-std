@@ -24,44 +24,63 @@ constexpr(runa: arch == xtensa_lx7) {
     our const SDA        := 21;
     our const SCL        := 22;
 
-    void pin_high = fn(int pin) {
-        if pin < 32 { reg[mem, 0x3FF44008, 32] = .(1 << pin) as int32; } else { reg[mem, 0x3FF44014, 32] = .(1 << .(pin - 32)) as int32; }
-    }
-    void pin_low = fn(int pin) {
-        if pin < 32 { reg[mem, 0x3FF4400C, 32] = .(1 << pin) as int32; } else { reg[mem, 0x3FF44018, 32] = .(1 << .(pin - 32)) as int32; }
-    }
-    void pin_write = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
-    bool pin_read = fn(int pin) {
-        if pin < 32 : return .(reg[mem, 0x3FF4403C, 32] as int >> pin & 1) != 0;
-        return .(reg[mem, 0x3FF44040, 32] as int >> .(pin - 32) & 1) != 0;
-    }
-    -- What the pin was told to be, not what it reads
-    void pin_toggle = fn(int pin) {
-        let on := 0;
-        if pin < 32 { on = reg[mem, 0x3FF44004, 32] as int >> pin & 1; } else { on = reg[mem, 0x3FF44010, 32] as int >> .(pin - 32) & 1; }
-        pin_write(pin, on == 0);
-    }
-    -- An output can also be read (mode 3)
-    void pin_output = fn(int pin) { let _a := gpio_reset_pin(pin); let _b := gpio_set_direction(pin, 3); }
-    void pin_input = fn(int pin) { let _a := gpio_reset_pin(pin); let _b := gpio_set_direction(pin, 1); let _c := gpio_set_pull_mode(pin, 3); }
-    void pin_input_pullup = fn(int pin) { let _a := gpio_reset_pin(pin); let _b := gpio_set_direction(pin, 1); let _c := gpio_set_pull_mode(pin, 0); }
+    -- The registers, with the names of the manual. The pins from 32 on have their own, after the ones of the first.
+    using EspPins = reg { 0x0: OUT uint32, 0x4: wo SET uint32, 0x8: wo CLEAR uint32 };       -- a 1 puts the pin up, or down
+    using EspUart = reg {
+        0x00: FIFO uint32,
+        0x14: CLKDIV reg[32] { 0..=19: DIV uint32, 20..=23: FRAG uint8 },
+        0x1C: ro STATUS reg[32] { 0..=7: RX_COUNT, 16..=23: TX_COUNT, 24..=27: TX_STATE },
+    };
+    using EspSpi = reg {
+        0x00: CMD reg[32] { 18: USR },
+        0x08: CTRL uint32,
+        0x18: CLOCK reg[32] { 0..=5: LOW uint8, 6..=11: HIGH uint8, 12..=17: COUNT uint8, 18..=30: PRE uint16 },
+        0x1C: USER reg[32] { 0: DOUTDIN, 27: MOSI, 28: MISO },
+        0x28: MOSI_BITS uint32,
+        0x2C: MISO_BITS uint32,
+        0x34: PIN uint32,
+        0x38: SLAVE uint32,
+        0x80: DATA .[uint32; 16],
+    };
+    using EspParts = reg[32] { 16: SPI3 };
+    const PINS_0    := reg[mem, 0x3FF44004, EspPins];
+    const PINS_32   := reg[mem, 0x3FF44010, EspPins];
+    const IN_0      := reg[mem, 0x3FF4403C, 32, ro];
+    const IN_32     := reg[mem, 0x3FF44040, 32, ro];
+    const UART0     := reg[mem, 0x3FF40000, EspUart];
+    const SPI3      := reg[mem, 0x3FF65000, EspSpi];
+    const CLOCK_ON  := reg[mem, 0x3FF000C0, EspParts];
+    const RESET     := reg[mem, 0x3FF000C4, EspParts];
 
     -- For the objects: where the pin is and its bit, found only once
-    int pin_where = fn(int pin) { if pin < 32 { return 0x3FF44008; } return 0x3FF44014; }
+    int pin_where = fn(int pin) { if pin < 32 { return PINS_0 as int; } return PINS_32 as int; }
     int pin_bit   = fn(int pin) { 1 << .(pin & 31) }
-    void fast_high = fn(int where, int bit) { let p := where as int*; p.* = bit; }
-    void fast_low  = fn(int where, int bit) { let p := .(where + 4) as int*; p.* = bit; }
+    void fast_high = fn(int where, int bit) { let port := where as EspPins*; port.SET = bit as uint32; }
+    void fast_low  = fn(int where, int bit) { let port := where as EspPins*; port.CLEAR = bit as uint32; }
     bool fast_read = fn(int where, int bit) {
-        if where == 0x3FF44008 : return .(reg[mem, 0x3FF4403C, 32] as int & bit) != 0;
-        return .(reg[mem, 0x3FF44040, 32] as int & bit) != 0;
+        if where == PINS_0 as int : return .(IN_0 as int & bit) != 0;
+        return .(IN_32 as int & bit) != 0;
     }
+    -- What the pin was told to be, not what it reads
     void fast_toggle = fn(int where, int bit) {
-        let p := .(where - 4) as int*;
-        if .(p.* & bit) == 0 { fast_high(where, bit); } else { fast_low(where, bit); }
+        let port := where as EspPins*;
+        if .(port.OUT & bit as uint32) == 0 { port.SET = bit as uint32; } else { port.CLEAR = bit as uint32; }
     }
 
+    @for f in (high, low, toggle) { void pin_$f = fn(int pin) { fast_$f(pin_where(pin), pin_bit(pin)); } }
+    bool pin_read  = fn(int pin) { fast_read(pin_where(pin), pin_bit(pin)) }
+    void pin_write = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
+
+    using EspMode = enum { input = 1, input_output = 3, open_drain = 7 };
+    using EspPull = enum { up, down, both, none };
+    void esp_pin = fn(int pin, EspMode mode) { _ = gpio_reset_pin(pin); _ = gpio_set_direction(pin, mode as int); }
+    void esp_pull = fn(int pin, EspPull pull) { _ = gpio_set_pull_mode(pin, pull as int); }
+    void pin_output = fn(int pin) { esp_pin(pin, .input_output); }              -- an output can also be read
+    void pin_input = fn(int pin) { esp_pin(pin, .input); esp_pull(pin, .none); }
+    void pin_input_pullup = fn(int pin) { esp_pin(pin, .input); esp_pull(pin, .up); }
+
     -- Open drain, with the resistor of the chip (45k: a fast or long wire needs its own)
-    void wire_start = fn(int pin) { let _a := gpio_reset_pin(pin); pin_high(pin); let _b := gpio_set_direction(pin, 7); let _c := gpio_set_pull_mode(pin, 0); }
+    void wire_start = fn(int pin) { _ = gpio_reset_pin(pin); pin_high(pin); _ = gpio_set_direction(pin, EspMode.open_drain as int); esp_pull(pin, .up); }
     void wire_low   = fn(int pin) { pin_low(pin); }
     void wire_high  = fn(int pin) { pin_high(pin); }
 
@@ -80,15 +99,15 @@ constexpr(runa: arch == xtensa_lx7) {
     }
 
     -- Serial: the UART 0, the one of the USB
-    void hal_uart_flush = fn() { while reg[mem, 0x3FF4001C, 32, 16..=27].* != 0 {} }
+    void hal_uart_flush = fn() { while true { let now := UART0.STATUS.*; if now.TX_COUNT == 0 && now.TX_STATE == 0 : break; } }
     void hal_uart_start = fn(uint32 baud) {
         hal_uart_flush();
         let div := .(1280000000 as uint32) / baud;              -- 80 MHz, in 16ths
-        reg[mem, 0x3FF40014, 32] = .(div >> 4 | .(div & 15) << 20) as int32;
+        UART0.CLKDIV = { DIV: div >> 4, FRAG: .(div & 15) as uint8 };
     }
-    void hal_uart_put   = fn(uint8 v) { while reg[mem, 0x3FF4001C, 32, 16..=23].* as int32 > 120 {} reg[mem, 0x3FF40000, 32] = v as int32; }
-    bool hal_uart_ready = fn() { reg[mem, 0x3FF4001C, 32, 0..=7].* != 0 }
-    uint8 hal_uart_get  = fn() { while reg[mem, 0x3FF4001C, 32, 0..=7].* == 0 {} reg[mem, 0x3FF40000, 32] as uint8 }
+    void hal_uart_put   = fn(uint8 v) { while UART0.STATUS.TX_COUNT > 120 {} UART0.FIFO = v as uint32; }
+    bool hal_uart_ready = fn() { UART0.STATUS.RX_COUNT != 0 }
+    uint8 hal_uart_get  = fn() { while UART0.STATUS.RX_COUNT == 0 {} UART0.FIFO as uint8 }
 
     -- Analog, up to about 3.1 V: 0..4095
     int esp_channel = fn(int pin) {
@@ -96,22 +115,22 @@ constexpr(runa: arch == xtensa_lx7) {
         if pin >= 34 : return pin - 28;
         return pin - 28;
     }
-    void hal_adc_start = fn(int pin) { let _a := adc1_config_width(3); let _b := adc1_config_channel_atten(esp_channel(pin), 3); }
+    void hal_adc_start = fn(int pin) { _ = adc1_config_width(3); _ = adc1_config_channel_atten(esp_channel(pin), 3); }
     int hal_adc_read = fn(int pin) { adc1_get_raw(esp_channel(pin)) }
 
     -- PWM, 0..255. The channel of a pin is its number, from 0 to 7 (two pins with the same rest by 8 share it).
     void hal_pwm_start = fn(int pin) {
         pin_output(pin);                                        -- so it can still be read
         let timer := .[int; 6] { 0, 8, 0, 5000, 0, 0 };         -- high speed, 8 bits, the timer 0
-        let _a := ledc_timer_config(&timer as int*);
+        _ = ledc_timer_config(&timer as int*);
         let channel := .[int; 9] { pin, 0, pin & 7, 0, 0, 0, 0, 0, 0 };
-        let _b := ledc_channel_config(&channel as int*);
+        _ = ledc_channel_config(&channel as int*);
     }
     void hal_pwm_write = fn(int pin, uint8 duty) {
         let v := duty as int;
         if v == 255 { v = 256; }
-        let _a := ledc_set_duty(0, pin & 7, v);
-        let _b := ledc_update_duty(0, pin & 7);
+        _ = ledc_set_duty(0, pin & 7, v);
+        _ = ledc_update_duty(0, pin & 7);
     }
 
     -- No I2C of the chip is used: the one made with the pins is as fast as the bus
@@ -122,10 +141,12 @@ constexpr(runa: arch == xtensa_lx7) {
     uint8 hal_twi_in   = fn(bool more) { 0 as uint8 }
 
     -- SPI: the VSPI. 18 is SCK, 23 MOSI, 19 MISO. Mode 0, the first bit is the highest.
+    void esp_spi_size = fn(int bytes) { SPI3.MOSI_BITS = .(bytes * 8 - 1) as uint32; SPI3.MISO_BITS = .(bytes * 8 - 1) as uint32; }
+    void esp_spi_go   = fn() { SPI3.CMD = { USR: true }; while SPI3.CMD.USR {} }
     void hal_spi_start = fn(uint32 hz) {
-        reg[mem, 0x3FF000C0, 32, 16..=16] = 0b1;                -- its clock
-        reg[mem, 0x3FF000C4, 32, 16..=16] = 0b1;
-        reg[mem, 0x3FF000C4, 32, 16..=16] = 0b0;
+        CLOCK_ON.SPI3 = true;
+        RESET.SPI3 = true;
+        RESET.SPI3 = false;
         pin_output(18); pin_output(23); pin_input(19);
         esp_rom_gpio_connect_out_signal(18, 63, 0, 0);
         esp_rom_gpio_connect_out_signal(23, 65, 0, 0);
@@ -135,19 +156,17 @@ constexpr(runa: arch == xtensa_lx7) {
         if n < 2 { n = 2; }
         let pre := n / 65;
         n = n / .(pre + 1);
-        reg[mem, 0x3FF65018, 32] = .(pre << 18 | .(n - 1) << 12 | .(n / 2 - 1) << 6 | n - 1) as int32;
-        reg[mem, 0x3FF65008, 32] = 0;
-        reg[mem, 0x3FF65034, 32] = 0;
-        reg[mem, 0x3FF65038, 32] = 0;
-        reg[mem, 0x3FF6501C, 32] = 0x18000001;                  -- sends and receives at the same time
-        reg[mem, 0x3FF65028, 32] = 7;
-        reg[mem, 0x3FF6502C, 32] = 7;
+        SPI3.CLOCK = { PRE: pre as uint16, COUNT: .(n - 1) as uint8, HIGH: .(n / 2 - 1) as uint8, LOW: .(n - 1) as uint8 };
+        SPI3.CTRL = 0;
+        SPI3.PIN = 0;
+        SPI3.SLAVE = 0;
+        SPI3.USER = { DOUTDIN: true, MOSI: true, MISO: true };  -- sends and receives at the same time
+        esp_spi_size(1);
     }
     uint8 hal_spi_byte = fn(uint8 v) {
-        reg[mem, 0x3FF65080, 32] = v as int32;
-        reg[mem, 0x3FF65000, 32] = 0x40000;
-        while reg[mem, 0x3FF65000, 32, 18..=18].* != 0 {}
-        reg[mem, 0x3FF65080, 32] as uint8
+        SPI3.DATA[0] = v as uint32;
+        esp_spi_go();
+        SPI3.DATA[0] as uint8
     }
     -- 64 bytes at a time: the buffer of the chip
     void esp_spi_turn = fn(byte* data, int count, bool read) {
@@ -156,58 +175,46 @@ constexpr(runa: arch == xtensa_lx7) {
         while left > 0 {
             let n := left;
             if n > 64 { n = 64; }
-            let buffer := 0x3FF65080 as int*;
             let i := 0;
             while i < n {
                 let v := at[i] as uint8 as int;
                 @for |k, bits| in (|1, 8|, |2, 16|, |3, 24|) { if i + $k < n { v = v | .(at[i + $k] as uint8 as int) << $bits; } }
-                buffer.* = v;
-                buffer = buffer + 1;
+                SPI3.DATA[i / 4] = v as uint32;
                 i += 4;
             }
-            reg[mem, 0x3FF65028, 32] = .(n * 8 - 1) as int32;
-            reg[mem, 0x3FF6502C, 32] = .(n * 8 - 1) as int32;
-            reg[mem, 0x3FF65000, 32] = 0x40000;
-            while reg[mem, 0x3FF65000, 32, 18..=18].* != 0 {}
+            esp_spi_size(n);
+            esp_spi_go();
             if read {
-                buffer = 0x3FF65080 as int*;
                 i = 0;
                 while i < n {
-                    let v := buffer.*;
+                    let v := SPI3.DATA[i / 4].* as int;
                     @for |k, bits| in (|0, 0|, |1, 8|, |2, 16|, |3, 24|) { if i + $k < n { at[i + $k] = .(v >> $bits & 255) as byte; } }
-                    buffer = buffer + 1;
                     i += 4;
                 }
             }
             at = at + n;
             left -= n;
         }
-        reg[mem, 0x3FF65028, 32] = 7;
-        reg[mem, 0x3FF6502C, 32] = 7;
+        esp_spi_size(1);
     }
     void hal_spi_write    = fn(byte* data, int count) { esp_spi_turn(data, count, false); }
     void hal_spi_exchange = fn(byte* data, int count) { esp_spi_turn(data, count, true); }
 
     -- Pins known when compiling: one write in the register that sets, or in the one that clears
-    @define ESP_PIN(NAME, N, B, SET, CLEAR, OUT, IN) {
+    @define ESP_PIN(NAME, N, B, PINS, IN) {
         namespace NAME {
             void output       = fn() { pin_output(N); }
             void input        = fn() { pin_input(N); }
             void input_pullup = fn() { pin_input_pullup(N); }
-            void high         = fn() { reg[mem, SET, 32] = 1 << B; }
-            void low          = fn() { reg[mem, CLEAR, 32] = 1 << B; }
-            void toggle       = fn() { if reg[mem, OUT, 32, B..=B].* == 0 { reg[mem, SET, 32] = 1 << B; } else { reg[mem, CLEAR, 32] = 1 << B; } }
-            void write        = fn(bool on) { if on { reg[mem, SET, 32] = 1 << B; } else { reg[mem, CLEAR, 32] = 1 << B; } }
-            bool read         = fn() { reg[mem, IN, 32, B..=B].* != 0 }
+            void high         = fn() { PINS.SET = 1 << B; }
+            void low          = fn() { PINS.CLEAR = 1 << B; }
+            void toggle       = fn() { if .(PINS.OUT & 1 << B) == 0 { PINS.SET = 1 << B; } else { PINS.CLEAR = 1 << B; } }
+            void write        = fn(bool on) { if on { PINS.SET = 1 << B; } else { PINS.CLEAR = 1 << B; } }
+            bool read         = fn() { .(IN as int & 1 << B) != 0 }
         }
     }
     namespace pins {
-        @for |p, n| in (|io0, 0|, |io1, 1|, |io2, 2|, |io3, 3|, |io4, 4|, |io5, 5|, |io12, 12|, |io13, 13|, |io14, 14|, |io15, 15|,
-                        |io16, 16|, |io17, 17|, |io18, 18|, |io19, 19|, |io21, 21|, |io22, 22|, |io23, 23|, |io25, 25|, |io26, 26|, |io27, 27|) {
-            ESP_PIN($p, $n, $n, 0x3FF44008, 0x3FF4400C, 0x3FF44004, 0x3FF4403C)
-        }
-        @for |p, n, b| in (|io32, 32, 0|, |io33, 33, 1|, |io34, 34, 2|, |io35, 35, 3|, |io36, 36, 4|, |io39, 39, 7|) {
-            ESP_PIN($p, $n, $b, 0x3FF44014, 0x3FF44018, 0x3FF44010, 0x3FF44040)
-        }
+        @for n in (0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27) { ESP_PIN(io$n, $n, $n, PINS_0, IN_0) }
+        @for |n, b| in (|32, 0|, |33, 1|, |34, 2|, |35, 3|, |36, 4|, |39, 7|) { ESP_PIN(io$n, $n, $b, PINS_32, IN_32) }
     }
 }

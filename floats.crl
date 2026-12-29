@@ -188,6 +188,46 @@ ulong float_layout = fn(byte* dst, ulong start, byte* f_digits, ulong f_count, i
     return n;
 }
 
+-- The digits of a number that has few of them, as most do: `whole` / 10^places is the same float, and a division
+-- of two exact numbers is rounded as reading the text is. The first `places` that does it gives the shortest text,
+-- and with `whole` so small there is only one. False if it needs the long way.
+constexpr(runa: arch == x86_64 or arch == aarch64) {
+    |bool, ulong, int| float_few_digits = fn(byte* f_digits, uint64 bits, ulong size) {
+        let f_bits := bits;
+        let f_small := bits as uint32;
+        let f_value := .(&f_bits as float64*).*;
+        let f_most := 1125899906842624.0 as float64;            -- 2^50
+        if size == 4 { f_value = .(&f_small as float32*).* as float64; f_most = 2097152.0 as float64; }
+
+        let f_scale := 1.0 as float64;
+        let f_places := 0;
+        while f_places <= 22 && f_value * f_scale < f_most {
+            let f_whole := .(f_value * f_scale + 0.5) as uint64;
+            let f_back := .(f_whole as float64) / f_scale;
+            let f_same := f_back == f_value;
+            if size == 4 {
+                -- in the middle of two, nobody knows to which side the number was
+                let f_middle := .(.(&f_back as uint64*).*) & 0x1FFFFFFF;
+                if f_middle == 0x10000000 : break;
+                f_same = .(f_back as float32) as float64 == f_value;
+            }
+            if f_same && f_whole > 0 {
+                let f_count := 0 as ulong;
+                let f_left := f_whole;
+                while f_left > 0 { f_left = f_left / 10; f_count++; }
+                let i := f_count;
+                while i > 0 { i -= 1; f_digits[i] = .(f_whole % 10 + 48) as byte; f_whole = f_whole / 10; }
+                let f_point := f_count as int - f_places;
+                while f_count > 1 && f_digits[f_count - 1] == 48 { f_count -= 1; }
+                return true, f_count, f_point;
+            }
+            f_scale = f_scale * 10.0;
+            f_places++;
+        }
+        return false, 0 as ulong, 0;
+    }
+}
+
 -- Text of the float of `size` bytes whose bits are `bits`, without a final NUL. It needs up to
 -- 25 bytes. Returns the length.
 --
@@ -218,6 +258,16 @@ ulong float_to_text = fn(byte* dst, uint64 bits, ulong size) {
     if f_exp == 0 && f_mant == 0 {
         dst[n] = 48; dst[n + 1] = 46; dst[n + 2] = 48;
         return n + 3;
+    }
+
+    constexpr(runa: arch == x86_64 or arch == aarch64) {
+        if size != 2 {
+            let f_buffer := .[byte; 24] { :: };
+            let f_sign := .(1 as uint64) << .(size * 8 - 1);
+            if var f_ok, f_few, f_where := float_few_digits(&f_buffer as byte*, bits & .(f_sign - 1), size); f_ok {
+                return float_layout(dst, n, &f_buffer as byte*, f_few, f_where);
+            }
+        }
     }
 
     let f_edge := false;

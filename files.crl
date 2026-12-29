@@ -3,7 +3,7 @@
 --     if let text, ok := read_file("notes.txt"); ok { ... text.deinit(); }
 --     write_file("notes.txt", "all of it");
 --
---     let f := file.open("log.txt", FILE_APPEND);
+--     let f := file.open("log.txt", .append);
 --     if f.ok() { f.write("a line\n"); f.close(); }
 --
 --     let r := reader.init(f);  while r.read_line(&line) { ... }  r.deinit();
@@ -17,10 +17,19 @@
     ..@import("sys");
 }
 
-our const FILE_READ   := 0;
-our const FILE_WRITE  := 1;       -- from zero: what it had is lost
-our const FILE_APPEND := 2;       -- after what it has
-our const FILE_UPDATE := 3;       -- to read and write what it has
+using file_mode = enum {
+    read,
+    write,          -- from zero: what it had is lost
+    append,         -- after what it has
+    update,         -- to read and write what it has
+};
+-- The same, with the names that they had before
+our const FILE_READ   := file_mode.read;
+our const FILE_WRITE  := file_mode.write;
+our const FILE_APPEND := file_mode.append;
+our const FILE_UPDATE := file_mode.update;
+
+using file_from = enum { start, here, end };        -- where a `seek` counts from: the numbers of all the systems
 
 -- The mode and the numbers of each system.
 constexpr(runa: os == Windows) {
@@ -34,27 +43,27 @@ constexpr(runa: os == Windows) {
 }
 
 -- On an error these return less than 0.
-int file_open_raw = fn(byte* name, int mode) {
+int file_open_raw = fn(byte* name, file_mode mode) {
     constexpr(runa: os == Windows) {
         let access := 0x80000000 as uint32;
         let what := 3 as uint32;                        -- it has to exist
-        if mode == FILE_WRITE { access = 0x40000000 as uint32; what = 2 as uint32; }
-        if mode == FILE_APPEND { access = 4 as uint32; what = 4 as uint32; }
-        if mode == FILE_UPDATE { access = 0xC0000000 as uint32; what = 4 as uint32; }
+        if mode == .write { access = 0x40000000 as uint32; what = 2 as uint32; }
+        if mode == .append { access = 4 as uint32; what = 4 as uint32; }
+        if mode == .update { access = 0xC0000000 as uint32; what = 4 as uint32; }
         return CreateFileA(name, access, 7 as uint32, 0 as ulong, what, 0x80 as uint32, 0 as ulong) as int;
     }
     constexpr(runa: os == Darwin) {
         let flags := 0;
-        if mode == FILE_WRITE { flags = 0x601; }
-        if mode == FILE_APPEND { flags = 0x209; }
-        if mode == FILE_UPDATE { flags = 0x202; }
+        if mode == .write { flags = 0x601; }
+        if mode == .append { flags = 0x209; }
+        if mode == .update { flags = 0x202; }
         return syscall! 0x5(name, flags, 420);
     }
     constexpr(runa: os == Linux or os == "android") {
         let flags := 0;
-        if mode == FILE_WRITE { flags = 0x241; }
-        if mode == FILE_APPEND { flags = 0x441; }
-        if mode == FILE_UPDATE { flags = 0x42; }
+        if mode == .write { flags = 0x241; }
+        if mode == .append { flags = 0x441; }
+        if mode == .update { flags = 0x42; }
         constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x101(-100, name, flags, 420); }
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x38(-100, name, flags, 420); }
     }
@@ -90,17 +99,16 @@ int file_write_raw = fn(int handle, byte* from, ulong bytes) {
     }
 }
 
--- `from` is 0 for the start, 1 for where it is and 2 for the end.
-int file_seek_raw = fn(int handle, int where, int from) {
+int file_seek_raw = fn(int handle, int where, file_from from) {
     constexpr(runa: os == Windows) {
         let now := 0 as int64;
         if SetFilePointerEx(handle as ulong, where as int64, &now, from as uint32) == 0 { return -1; }
         return now as int;
     }
-    constexpr(runa: os == Darwin) { return syscall! 0xC7(handle, where, from); }
+    constexpr(runa: os == Darwin) { return syscall! 0xC7(handle, where, from as int); }
     constexpr(runa: os == Linux or os == "android") {
-        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x8(handle, where, from); }
-        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x3E(handle, where, from); }
+        constexpr(runa: arch == x86_64 or larch == x86_64) { return syscall! 0x8(handle, where, from as int); }
+        constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return syscall! 0x3E(handle, where, from as int); }
     }
 }
 
@@ -184,9 +192,9 @@ extend file {
         return true;
     }
 
-    int seek = fn(self, int where) { file_seek_raw(self->0.*, where, 0) }
-    int seek_end = fn(self) { file_seek_raw(self->0.*, 0, 2) }
-    int position = fn(self) { file_seek_raw(self->0.*, 0, 1) }
+    int seek = fn(self, int where) { file_seek_raw(self->0.*, where, .start) }
+    int seek_end = fn(self) { file_seek_raw(self->0.*, 0, .end) }
+    int position = fn(self) { file_seek_raw(self->0.*, 0, .here) }
     -- -1 for what has no size, like a pipe
     int size = fn(self) {
         let now := self.*.position();
@@ -214,7 +222,7 @@ extend file {
     }
 
     @for t in (string, heap_string, c_strz) {
-        file open = fn($t name, int mode) {
+        file open = fn($t name, file_mode mode) {
             let path := name.copy();
             let handle := file_open_raw(path.data(), mode);
             path.deinit();
@@ -228,7 +236,7 @@ extend file {
 
 @for t in (string, heap_string, c_strz) {
     |heap_string, bool| read_file = fn($t name) {
-        let f := file.open(name, FILE_READ);
+        let f := file.open(name, .read);
         if !f.ok() : return ""::copy(), false;
         let text := f.read_rest();
         f.close();
@@ -236,7 +244,7 @@ extend file {
     }
     @for o in (string, heap_string, c_strz) {
         bool write_file = fn($t name, $o text) {
-            let f := file.open(name, FILE_WRITE);
+            let f := file.open(name, .write);
             if !f.ok() : return false;
             let done := f.write(text);
             f.close();
@@ -251,7 +259,7 @@ extend file {
         }
     }
     bool file_exists = fn($t name) {
-        let f := file.open(name, FILE_READ);
+        let f := file.open(name, .read);
         let there := f.ok();
         f.close();
         return there;

@@ -125,23 +125,19 @@ bool text_utf8 = fn(byte* at, ulong bytes) {
 
 -- let it := line.split(","); let part := ""::view();
 -- while it.next(&part) { ... }
-using splitter = |string, string, int|;      -- what is left, the separator, how it cuts
-
-const SPLIT_TEXT  := 0;
-const SPLIT_LINES := 1;
-const SPLIT_WORDS := 2;
-const SPLIT_END   := 3;
+using split_by = enum { text, lines, words, over };
+using splitter = |string, string, split_by|;     -- what is left, the separator, how it cuts
 
 extend splitter {
     bool next = fn(self, string* part) {
         let kind := self->2.*;
-        if kind == SPLIT_END : return false;
+        if kind == .over : return false;
         if var left, rest := self->0.*; false {}
         let at := rest as byte*;
 
-        if kind == SPLIT_WORDS {
+        if kind == .words {
             while left > 0 && at[0].is_space() { at = at + 1; left -= 1; }
-            if left == 0 { self->2.* = SPLIT_END; return false; }
+            if left == 0 { self->2.* = .over; return false; }
             let n := 0 as ulong;
             while n < left && !at[n].is_space() { n++; }
             part.* = text_at(at, n);
@@ -155,12 +151,12 @@ extend splitter {
         else if size > 1 { n = mem_find(at, left, sep as byte*, size); }
 
         if n == left {
-            self->2.* = SPLIT_END;
+            self->2.* = .over;
             -- the last line usually ends too: there isn't an empty one after it
-            if kind == SPLIT_LINES && left == 0 : return false;
+            if kind == .lines && left == 0 : return false;
         } else { self->0.* = text_at(at + n + size, left - n - size); }
 
-        if kind == SPLIT_LINES && n > 0 { if at[n - 1] == 13 { n -= 1; } }
+        if kind == .lines && n > 0 { if at[n - 1] == 13 { n -= 1; } }
         part.* = text_at(at, n);
         return true;
     }
@@ -223,8 +219,8 @@ extend splitter {
     }
     string trimmed = fn(self) { let s := self.*.trimmed_start(); s.trimmed_end() }
 
-    splitter lines = fn(self) { return self.*.view(), text_at("\n" as byte*, 1 as ulong), SPLIT_LINES; }
-    splitter words = fn(self) { return self.*.view(), text_at("" as byte*, 0 as ulong), SPLIT_WORDS; }
+    splitter lines = fn(self) { return self.*.view(), text_at("\n" as byte*, 1 as ulong), split_by.lines; }
+    splitter words = fn(self) { return self.*.view(), text_at("" as byte*, 0 as ulong), split_by.words; }
 
     bool is_ascii = fn(self) {
         let at := self.*.data();
@@ -396,7 +392,7 @@ extend splitter {
         -- Around the first `what`. Without one, `before` is everything and `after` is empty.
         string before = fn(self, $o what) { self.*.take(self.*.index_of(what)) }
         string after = fn(self, $o what) { self.*.skip(self.*.index_of(what) + what.size()) }
-        splitter split = fn(self, $o by) { return self.*.view(), by.view(), SPLIT_TEXT; }
+        splitter split = fn(self, $o by) { return self.*.view(), by.view(), split_by.text; }
 
         heap_string plus = fn(self, $o other) {
             let n := self.*.size();

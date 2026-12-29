@@ -5,6 +5,7 @@
 --
 -- All of them end in one of the `mem_*`, which work on `byte*`:
 --   x86_64 and aarch64   blocks of 64 bytes (`uint512`: SSE2 on x86_64), then words of 8
+--                        and the searches look at 16 bytes at a time, with SSE2 or NEON
 --   llvm                 plain loops, which it knows and turns into vectors or `memcpy`
 --   microcontrollers     words of the machine when both sides are aligned
 
@@ -139,6 +140,136 @@ int mem_order = fn(byte* a, byte* b, ulong bytes) {
     return 0;
 }
 
+-- Some bytes to look for: up to 4 ranges, each one with 16 times its first byte and 16 times how many come after it.
+using byte_set = |uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64, uint64|;
+extend byte_set {
+    -- All start as the first one: the ones that aren't given don't add anything
+    void start = fn(self, uint8 from, uint8 to) { let k := 0; while k < 4 { self.*.range(k, from, to); k++; } }
+    void range = fn(self, int k, uint8 from, uint8 to) {
+        let at := self as uint64* + k * 4;
+        at[0] = .(from as uint64) * .(LOW as uint64); at[1] = at[0];
+        at[2] = .(.(to - from) as uint64) * .(LOW as uint64); at[3] = at[2];
+    }
+    bool has = fn(self, uint8 c) {
+        let at := self as uint8*;
+        return c - at[0] <= at[16] || c - at[32] <= at[48] || c - at[64] <= at[80] || c - at[96] <= at[112];
+    }
+}
+
+-- The searches with vectors, 16 bytes at a time: from `from` on, while the place is at most `last`. They give where the
+-- first one is and true, or where they stopped and false.
+--   vector_index   the byte that `a` has 8 times
+--   vector_pair    a byte of `a` that has one of `b` `far` bytes after it
+--   vector_set     a byte of a `byte_set`
+constexpr(runa: arch == x86_64) {
+    |ulong, bool| vector_index = fn(byte* at, ulong from, ulong last, uint64 a) {
+        let i := from;
+        let mark := 0 as uint32;
+        let there := 0 as ulong;
+        asm!("movq xmm1, {5}", "punpcklqdq xmm1, xmm1",
+             "2: movdqu xmm0, [{3} + {0}]",
+             "movdqa xmm2, xmm0", "pcmpeqb xmm2, xmm1",
+             "pmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {4}", "jbe 2b", "jmp 4f",
+             "3: bsf {2:32}, {1}", "add {0}, {2}", "4:",
+             inout(reg) i, out(reg) mark, out(reg) there, in(reg) at, in(reg) last, in(reg) a,
+             clobber(xmm0, xmm1, xmm2));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_pair = fn(byte* at, ulong from, ulong last, uint64 a, uint64 b, ulong far) {
+        let i := from;
+        let other := far;
+        let mark := 0 as uint32;
+        let there := 0 as ulong;
+        asm!("movq xmm1, {5}", "punpcklqdq xmm1, xmm1", "movq xmm4, {6}", "punpcklqdq xmm4, xmm4", "add {7}, {3}",
+             "2: movdqu xmm0, [{3} + {0}]",
+             "movdqu xmm3, [{7} + {0}]", "movdqa xmm2, xmm0", "pcmpeqb xmm2, xmm1", "pcmpeqb xmm3, xmm4", "pand xmm2, xmm3",
+             "pmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {4}", "jbe 2b", "jmp 4f",
+             "3: bsf {2:32}, {1}", "add {0}, {2}", "4:",
+             inout(reg) i, out(reg) mark, out(reg) there, in(reg) at, in(reg) last, in(reg) a, in(reg) b, inout(reg) other,
+             clobber(xmm0, xmm1, xmm2, xmm3, xmm4));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_set = fn(byte* at, ulong from, ulong last, byte_set* set) {
+        let i := from;
+        let mark := 0 as uint32;
+        let there := 0 as ulong;
+        asm!("movdqu xmm8, [{5} + 0]", "movdqu xmm9, [{5} + 16]",
+             "movdqu xmm10, [{5} + 32]", "movdqu xmm11, [{5} + 48]",
+             "movdqu xmm12, [{5} + 64]", "movdqu xmm13, [{5} + 80]",
+             "movdqu xmm14, [{5} + 96]", "movdqu xmm15, [{5} + 112]",
+             "2: movdqu xmm0, [{3} + {0}]",
+             "movdqa xmm1, xmm0", "psubb xmm1, xmm8", "movdqa xmm2, xmm1", "pminub xmm2, xmm9", "pcmpeqb xmm2, xmm1",
+             "movdqa xmm3, xmm0", "psubb xmm3, xmm10", "movdqa xmm4, xmm3", "pminub xmm4, xmm11", "pcmpeqb xmm4, xmm3", "por xmm2, xmm4",
+             "movdqa xmm3, xmm0", "psubb xmm3, xmm12", "movdqa xmm4, xmm3", "pminub xmm4, xmm13", "pcmpeqb xmm4, xmm3", "por xmm2, xmm4",
+             "movdqa xmm3, xmm0", "psubb xmm3, xmm14", "movdqa xmm4, xmm3", "pminub xmm4, xmm15", "pcmpeqb xmm4, xmm3", "por xmm2, xmm4",
+             "pmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {4}", "jbe 2b", "jmp 4f",
+             "3: bsf {2:32}, {1}", "add {0}, {2}", "4:",
+             inout(reg) i, out(reg) mark, out(reg) there, in(reg) at, in(reg) last, in(reg) set,
+             clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15));
+        return i, mark != 0;
+    }
+}
+constexpr(runa: arch == aarch64) {
+    |ulong, bool| vector_index = fn(byte* at, ulong from, ulong last, uint64 a) {
+        let i := from;
+        let mark := 0 as uint64;
+        asm!("dup v1.2d, {4}",
+             "2: ldr q0, [{2}, {0}]",
+             "cmeq v2.16b, v0.16b, v1.16b",
+             "shrn v2.8b, v2.8h, #4", "fmov {1}, d2", "cbnz {1}, 3f", "add {0}, {0}, #16", "cmp {0}, {3}", "b.ls 2b", "b 4f",
+             "3: rbit x17, {1}", "clz x17, x17", "add {0}, {0}, x17, lsr #2", "4:",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) a,
+             clobber(v0, v1, v2, x17));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_pair = fn(byte* at, ulong from, ulong last, uint64 a, uint64 b, ulong far) {
+        let i := from;
+        let other := far;
+        let mark := 0 as uint64;
+        asm!("dup v1.2d, {4}", "dup v4.2d, {5}", "add {6}, {6}, {2}",
+             "2: ldr q0, [{2}, {0}]",
+             "ldr q3, [{6}, {0}]", "cmeq v2.16b, v0.16b, v1.16b", "cmeq v3.16b, v3.16b, v4.16b", "and v2.16b, v2.16b, v3.16b",
+             "shrn v2.8b, v2.8h, #4", "fmov {1}, d2", "cbnz {1}, 3f", "add {0}, {0}, #16", "cmp {0}, {3}", "b.ls 2b", "b 4f",
+             "3: rbit x17, {1}", "clz x17, x17", "add {0}, {0}, x17, lsr #2", "4:",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) a, in(reg) b, inout(reg) other,
+             clobber(v0, v1, v2, v3, v4, x17));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_set = fn(byte* at, ulong from, ulong last, byte_set* set) {
+        let i := from;
+        let mark := 0 as uint64;
+        asm!("ldp q16, q17, [{4}]", "ldp q18, q19, [{4}, #32]", "ldp q20, q21, [{4}, #64]", "ldp q22, q23, [{4}, #96]",
+             "2: ldr q0, [{2}, {0}]",
+             "sub v1.16b, v0.16b, v16.16b", "cmhs v2.16b, v17.16b, v1.16b",
+             "sub v3.16b, v0.16b, v18.16b", "cmhs v4.16b, v19.16b, v3.16b", "orr v2.16b, v2.16b, v4.16b",
+             "sub v3.16b, v0.16b, v20.16b", "cmhs v4.16b, v21.16b, v3.16b", "orr v2.16b, v2.16b, v4.16b",
+             "sub v3.16b, v0.16b, v22.16b", "cmhs v4.16b, v23.16b, v3.16b", "orr v2.16b, v2.16b, v4.16b",
+             "shrn v2.8b, v2.8h, #4", "fmov {1}, d2", "cbnz {1}, 3f", "add {0}, {0}, #16", "cmp {0}, {3}", "b.ls 2b", "b 4f",
+             "3: rbit x17, {1}", "clz x17, x17", "add {0}, {0}, x17, lsr #2", "4:",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) set,
+             clobber(v0, v1, v2, v3, v4, v16, v17, v18, v19, v20, v21, v22, v23, x17));
+        return i, mark != 0;
+    }
+}
+
+-- Where the first byte of the set is, or `bytes` when there is none.
+ulong mem_index_set = fn(byte* at, byte_set* set, ulong bytes) {
+    let i := 0 as ulong;
+    constexpr(runa: arch == x86_64 or arch == aarch64) {
+        if bytes >= 16 {
+            if var there, found := vector_set(at, i, bytes - 16, set); true {
+                if found : return there;
+                i = there;
+            }
+        }
+    }
+    while i < bytes {
+        if set.*.has(at[i] as uint8) : return i;
+        i++;
+    }
+    return bytes;
+}
+
 -- Where `value` is, or `bytes` when it isn't there.
 ulong mem_index = fn(byte* at, byte value, ulong bytes) {
     let i := 0 as ulong;
@@ -152,6 +283,13 @@ ulong mem_index = fn(byte* at, byte value, ulong bytes) {
             let mark := ZERO_BYTES(x);
             if mark != 0 : return i + mem_first(mark) as ulong;
             i += 8;
+            -- it isn't near
+            if i + 16 <= bytes {
+                if var there, found := vector_index(at, i, bytes - 16, pattern); true {
+                    if found : return there;
+                    i = there;
+                }
+            }
         }
     }
     while i < bytes {
@@ -194,8 +332,8 @@ ulong mem_length = fn(byte* text) {
     return n;
 }
 
--- Where the block `what` starts in `at`, or `bytes` when it isn't there. It looks for the rarest
--- thing it can check fast, the first byte, and compares the rest only there.
+-- Where the block `what` starts in `at`, or `bytes` when it isn't there. It looks for its first byte (with
+-- vectors, also for the last one), and compares the rest only there.
 ulong mem_find = fn(byte* at, ulong bytes, byte* what, ulong size) {
     if size == 0 : return 0 as ulong;
     if size > bytes : return bytes;
@@ -204,6 +342,19 @@ ulong mem_find = fn(byte* at, ulong bytes, byte* what, ulong size) {
     let final := what[size - 1];
     let end := bytes - size + 1;
     let i := 0 as ulong;
+    constexpr(runa: arch == x86_64 or arch == aarch64) {
+        let a := .(first as uint8 as uint64) * .(LOW as uint64);
+        let b := .(final as uint8 as uint64) * .(LOW as uint64);
+        while i + 16 <= end {
+            if var there, found := vector_pair(at, i, end - 16, a, b, size - 1); true {
+                i = there;
+                if found {
+                    if mem_same(at + i, what, size) : return i;
+                    i++;
+                }
+            }
+        }
+    }
     while i < end {
         i += mem_index(at + i, first, end - i);
         if i >= end : return bytes;

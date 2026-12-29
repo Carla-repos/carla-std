@@ -12,30 +12,99 @@ constexpr(runa: arch == avr) {
     our const SDA        := 18;
     our const SCL        := 19;
 
+    -- The registers, with the names of the datasheet
+    using UnoPins = reg[8] { 0: b0, 1: b1, 2: b2, 3: b3, 4: b4, 5: b5, 6: b6, 7: b7 };
+    using UnoPort = reg {
+        0x0: PIN reg[8] { 0: w1c b0, 1: w1c b1, 2: w1c b2, 3: w1c b3, 4: w1c b4, 5: w1c b5, 6: w1c b6, 7: w1c b7 },      -- a 1 turns over the pin
+        0x1: DDR UnoPins,
+        0x2: PORT UnoPins,
+        0x0: PIN_BITS uint8,                        -- the same three, for a bit that is only known later
+        0x1: DDR_BITS uint8,
+        0x2: PORT_BITS uint8,
+    };
+    using UnoCompare = enum { off, toggle, pwm, inverted };
+    using UnoTimer8 = reg {
+        0x0: TCCRA reg[8] { 0..=1: WGM { normal, phase_pwm, ctc, fast_pwm }, 4..=5: COMB UnoCompare, 6..=7: COMA UnoCompare },
+        0x1: TCCRB reg[8] { 0..=2: CS uint8 },      -- the clock, that isn't the same in the timers 0 and 2
+        0x3: OCRA uint8,
+        0x4: OCRB uint8,
+    };
+    using UnoTimer16 = reg {
+        0x0: TCCRA reg[8] { 0..=1: WGM { normal, phase_pwm8, phase_pwm9, phase_pwm10 }, 4..=5: COMB UnoCompare, 6..=7: COMA UnoCompare },
+        0x1: TCCRB reg[8] { 0..=2: CS { stopped, div1, div8, div64, div256, div1024 } },
+        0x8: OCRA uint16,
+        0xA: OCRB uint16,
+    };
+    using UnoUsart = reg {
+        0x0: UCSRA reg[8] { 1: U2X, 5: ro UDRE, 6: w1c TXC, 7: ro RXC },
+        0x1: UCSRB reg[8] { 3: TXEN, 4: RXEN },
+        0x2: UCSRC reg[8] { 1..=2: UCSZ { five, six, seven, eight } = .eight },
+        0x4: UBRR uint16,
+        0x6: UDR uint8,
+    };
+    using UnoAdc = reg {
+        0x0: ADC uint16,
+        0x2: ADCSRA reg[8] { 0..=2: ADPS { div2 = 1, div4, div8, div16, div32, div64, div128 }, 4: w1c ADIF, 6: ADSC, 7: ADEN },
+        0x4: ADMUX reg[8] { 0..=3: MUX uint8, 6..=7: REFS { aref, avcc, internal = 3 } },
+    };
+    using UnoTwcr = reg[8] { 2: TWEN, 4: TWSTO, 5: TWSTA, 6: TWEA, 7: w1c TWINT };
+    using UnoTwi = reg {
+        0x0: TWBR uint8,
+        0x1: TWSR reg[8] { 0..=1: TWPS uint8, 3..=7: ro TWS { address_answered = 3, byte_answered = 5, read_answered = 8 } },
+        0x3: TWDR uint8,
+        0x4: TWCR UnoTwcr,
+    };
+    using UnoSpi = reg {
+        0x0: SPCR reg[8] { 0..=1: SPR { div4, div16, div64, div128 }, 4: MSTR, 6: SPE },
+        0x1: SPSR reg[8] { 0: SPI2X, 7: ro SPIF },
+        0x2: SPDR uint8,
+    };
+    const PORTB  := reg[mem, 0x23, UnoPort];
+    const PORTC  := reg[mem, 0x26, UnoPort];
+    const PORTD  := reg[mem, 0x29, UnoPort];
+    const TC0    := reg[mem, 0x44, UnoTimer8];
+    const TC1    := reg[mem, 0x80, UnoTimer16];
+    const TC2    := reg[mem, 0xB0, UnoTimer8];
+    const SPI    := reg[mem, 0x4C, UnoSpi];
+    const ADC    := reg[mem, 0x78, UnoAdc];
+    const TWI    := reg[mem, 0xB8, UnoTwi];
+    const USART0 := reg[mem, 0xC0, UnoUsart];
+    const TIMSK0 := reg[mem, 0x6E, reg[8] { 0: TOIE }];
+    const SREG   := reg[mem, 0x5F, reg[8] { 7: I }];
+
     -- Pins known when compiling: one instruction (`sbi`, `cbi`), 2 cycles, that nothing interrupts
-    @define UNO_PIN(NAME, IN, DDR, PORT, B, MASK) {
-        namespace NAME {
-            void output       = fn() { reg[mem, DDR, 8, B..=B] = 0b1; }
-            void input        = fn() { reg[mem, DDR, 8, B..=B] = 0b0; reg[mem, PORT, 8, B..=B] = 0b0; }
-            void input_pullup = fn() { reg[mem, DDR, 8, B..=B] = 0b0; reg[mem, PORT, 8, B..=B] = 0b1; }
-            void high         = fn() { reg[mem, PORT, 8, B..=B] = 0b1; }
-            void low          = fn() { reg[mem, PORT, 8, B..=B] = 0b0; }
-            void toggle       = fn() { reg[mem, IN, 8] = MASK; }
-            void write        = fn(bool on) { if on { reg[mem, PORT, 8, B..=B] = 0b1; } else { reg[mem, PORT, 8, B..=B] = 0b0; } }
-            bool read         = fn() { reg[mem, IN, 8, B..=B].* != 0 }
+    namespace pins {
+        @for |name, port, bit| in (
+            |d0, PORTD, b0|, |d1, PORTD, b1|, |d2, PORTD, b2|, |d3, PORTD, b3|, |d4, PORTD, b4|, |d5, PORTD, b5|, |d6, PORTD, b6|, |d7, PORTD, b7|,
+            |d8, PORTB, b0|, |d9, PORTB, b1|, |d10, PORTB, b2|, |d11, PORTB, b3|, |d12, PORTB, b4|, |d13, PORTB, b5|,
+            |a0, PORTC, b0|, |a1, PORTC, b1|, |a2, PORTC, b2|, |a3, PORTC, b3|, |a4, PORTC, b4|, |a5, PORTC, b5|) {
+            namespace $name {
+                void output       = fn() { $port.DDR.$bit = true; }
+                void input        = fn() { $port.DDR.$bit = false; $port.PORT.$bit = false; }
+                void input_pullup = fn() { $port.DDR.$bit = false; $port.PORT.$bit = true; }
+                void high         = fn() { $port.PORT.$bit = true; }
+                void low          = fn() { $port.PORT.$bit = false; }
+                void toggle       = fn() { $port.PIN = { $bit: true }; }
+                void write        = fn(bool on) { if on { $port.PORT.$bit = true; } else { $port.PORT.$bit = false; } }
+                bool read         = fn() { $port.PIN.$bit }
+            }
         }
     }
-    namespace pins {
-        @for |d, b, m| in (|d0, 0, 1|, |d1, 1, 2|, |d2, 2, 4|, |d3, 3, 8|, |d4, 4, 16|, |d5, 5, 32|, |d6, 6, 64|, |d7, 7, -128|) { UNO_PIN($d, 0x29, 0x2A, 0x2B, $b, $m) }
-        @for |d, b, m| in (|d8, 0, 1|, |d9, 1, 2|, |d10, 2, 4|, |d11, 3, 8|, |d12, 4, 16|, |d13, 5, 32|) { UNO_PIN($d, 0x23, 0x24, 0x25, $b, $m) }
-        @for |d, b, m| in (|a0, 0, 1|, |a1, 1, 2|, |a2, 2, 4|, |a3, 3, 8|, |a4, 4, 16|, |a5, 5, 32|) { UNO_PIN($d, 0x26, 0x27, 0x28, $b, $m) }
+
+    -- By a mask, for the pins that are only known when the program runs
+    extend UnoPort {
+        void high   = fn(self, uint8 mask) { self.PORT_BITS |= mask; }
+        void low    = fn(self, uint8 mask) { self.PORT_BITS &= !mask; }
+        void output = fn(self, uint8 mask) { self.DDR_BITS |= mask; }
+        void input  = fn(self, uint8 mask) { self.DDR_BITS &= !mask; }
+        void toggle = fn(self, uint8 mask) { self.PIN_BITS = mask; }
+        bool read   = fn(self, uint8 mask) { return .(self.PIN_BITS & mask) != 0; }
     }
 
-    -- The register IN of the pin's port; the ones of DDR and PORT come after it.
-    uint8* uno_port = fn(int pin) {
-        if pin < 8 : return 0x29 as uint8*;
-        if pin < 14 : return 0x23 as uint8*;
-        return 0x26 as uint8*;
+    UnoPort* uno_port = fn(int pin) {
+        if pin < 8 : return PORTD;
+        if pin < 14 : return PORTB;
+        return PORTC;
     }
     uint8 uno_mask = fn(int pin) {
         let bit := pin;
@@ -48,35 +117,35 @@ constexpr(runa: arch == avr) {
         return mask;
     }
 
-    void pin_low      = fn(int pin) { let p := uno_port(pin) + 2; p.* = p.* & !uno_mask(pin); }
-    void pin_high     = fn(int pin) { let p := uno_port(pin) + 2; p.* = p.* | uno_mask(pin); }
+    void pin_low      = fn(int pin) { uno_port(pin).low(uno_mask(pin)); }
+    void pin_high     = fn(int pin) { uno_port(pin).high(uno_mask(pin)); }
     void pin_write    = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
-    void pin_toggle   = fn(int pin) { let p := uno_port(pin); p.* = uno_mask(pin); }
-    bool pin_read     = fn(int pin) { let p := uno_port(pin); .(p.* & uno_mask(pin)) != 0 }
-    void pin_output   = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* | uno_mask(pin); }
-    void pin_input    = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_low(pin); }
-    void pin_input_pullup = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_high(pin); }
+    void pin_toggle   = fn(int pin) { uno_port(pin).toggle(uno_mask(pin)); }
+    bool pin_read     = fn(int pin) { uno_port(pin).read(uno_mask(pin)) }
+    void pin_output   = fn(int pin) { uno_port(pin).output(uno_mask(pin)); }
+    void pin_input    = fn(int pin) { uno_port(pin).input(uno_mask(pin)); pin_low(pin); }
+    void pin_input_pullup = fn(int pin) { uno_port(pin).input(uno_mask(pin)); pin_high(pin); }
 
     -- For the objects: where the pin is and its bit, found only once
     int pin_where    = fn(int pin) { uno_port(pin) as int }
     int pin_bit      = fn(int pin) { uno_mask(pin) as int }
-    void fast_high   = fn(int where, int bit) { let p := .(where + 2) as uint8*; p.* = p.* | .(bit as uint8); }
-    void fast_low    = fn(int where, int bit) { let p := .(where + 2) as uint8*; p.* = p.* & !.(bit as uint8); }
-    void fast_toggle = fn(int where, int bit) { let p := where as uint8*; p.* = bit as uint8; }
-    bool fast_read   = fn(int where, int bit) { let p := where as uint8*; .(p.* & .(bit as uint8)) != 0 }
+    void fast_high   = fn(int where, int bit) { let port := where as UnoPort*; port.PORT_BITS |= bit as uint8; }
+    void fast_low    = fn(int where, int bit) { let port := where as UnoPort*; port.PORT_BITS &= !.(bit as uint8); }
+    void fast_toggle = fn(int where, int bit) { let port := where as UnoPort*; port.PIN_BITS = bit as uint8; }
+    bool fast_read   = fn(int where, int bit) { let port := where as UnoPort*; .(port.PIN_BITS & bit as uint8) != 0 }
 
     -- Open drain, for the wires that two sides pull down: the pin is an output of 0, or an input with the
     -- resistor of the chip (20 to 50k: a fast or long wire needs its own). In this order it never gives 5 V.
     void wire_start = fn(int pin) { pin_input_pullup(pin); }
-    void wire_low   = fn(int pin) { pin_low(pin); let p := uno_port(pin) + 1; p.* = p.* | uno_mask(pin); }
-    void wire_high  = fn(int pin) { let p := uno_port(pin) + 1; p.* = p.* & !uno_mask(pin); pin_high(pin); }
+    void wire_low   = fn(int pin) { pin_low(pin); pin_output(pin); }
+    void wire_high  = fn(int pin) { pin_input_pullup(pin); }
 
     -- Time
     void hal_start = fn() {
-        reg[mem, 0x44, 8] = 3;                      -- TCCR0A: fast PWM
-        reg[mem, 0x45, 8] = 3;                      -- TCCR0B: 16 MHz / 64, 4 us
-        reg[mem, 0x6E, 8] = 1;                      -- TIMSK0: the interrupt of each 256
-        reg[mem, 0x5F, 8, 7..=7] = 0b1;             -- interrupts on
+        TC0.TCCRA = { WGM: .fast_pwm };
+        TC0.TCCRB = { CS: 3 };                      -- 16 MHz / 64, 4 us
+        TIMSK0 = { TOIE: true };                    -- the interrupt of each 256
+        SREG.I = true;                              -- interrupts on
     }
     uint32 micros = fn() { __carla_avr_ticks() * 4 }
     uint32 millis = fn() { let n := __carla_avr_overflows(); n + n / 125 * 3 + n % 125 * 3 / 125 }  -- x 1.024
@@ -95,31 +164,29 @@ constexpr(runa: arch == avr) {
     -- Serial
     void hal_uart_start = fn(uint32 baud) {
         let div := .(.(4000000 as uint32) / baud - 1) / 2;      -- 16 MHz / 8 / baud - 1, rounded
-        reg[mem, 0xC0, 8] = 2;                                  -- UCSR0A: double speed
-        reg[mem, 0xC5, 8] = .(div >> 8) as int8;
-        reg[mem, 0xC4, 8] = div as int8;
-        reg[mem, 0xC2, 8] = 6;                                  -- 8N1
-        reg[mem, 0xC1, 8] = 24;                                 -- receives and sends
+        USART0.UCSRA = { U2X: true };                           -- double speed
+        USART0.UBRR = div as uint16;
+        USART0.UCSRC = { UCSZ: .eight };                        -- 8N1
+        USART0.UCSRB = { RXEN: true, TXEN: true };
     }
-    void hal_uart_put   = fn(uint8 v) { while reg[mem, 0xC0, 8, 5..=5].* == 0 {} reg[mem, 0xC6, 8] = v as int8; }
-    void hal_uart_flush = fn() { while reg[mem, 0xC0, 8, 5..=5].* == 0 {} delay_us(200); }
-    bool hal_uart_ready = fn() { reg[mem, 0xC0, 8, 7..=7].* != 0 }
-    uint8 hal_uart_get  = fn() { while reg[mem, 0xC0, 8, 7..=7].* == 0 {} reg[mem, 0xC6, 8] as uint8 }
+    void hal_uart_put   = fn(uint8 v) { while !USART0.UCSRA.UDRE {} USART0.UDR = v; }
+    void hal_uart_flush = fn() { while !USART0.UCSRA.UDRE {} delay_us(200); }
+    bool hal_uart_ready = fn() { USART0.UCSRA.RXC }
+    uint8 hal_uart_get  = fn() { while !USART0.UCSRA.RXC {} USART0.UDR }
 
     -- Analog, with 5 V as the maximum: 0..1023 in 104 us
     void hal_adc_start = fn(int pin) {}
     int hal_adc_read = fn(int pin) {
-        reg[mem, 0x7C, 8] = .(pin - 14 & 7 | 64) as int8;       -- ADMUX
-        reg[mem, 0x7A, 8] = -57;                                -- ADCSRA (0xC7): on, start, 125 kHz
-        while reg[mem, 0x7A, 8, 6..=6].* != 0 {}
-        let low := reg[mem, 0x78, 8] as uint8 as int;
-        low | .(reg[mem, 0x79, 8] as uint8 as int) << 8
+        ADC.ADMUX = { REFS: .avcc, MUX: .(pin - 14 & 7) as uint8 };
+        ADC.ADCSRA = { ADEN: true, ADSC: true, ADPS: .div128 };                 -- 125 kHz
+        while ADC.ADCSRA.ADSC {}
+        ADC.ADC as int
     }
 
     -- PWM, 0..255
     void hal_pwm_start = fn(int pin) {
-        if pin == 9 || pin == 10 { reg[mem, 0x80, 8, 0..=0] = 0b1; reg[mem, 0x81, 8] = 3; }
-        if pin == 3 || pin == 11 { reg[mem, 0xB0, 8, 0..=0] = 0b1; reg[mem, 0xB1, 8] = 4; }
+        if pin == 9 || pin == 10 { TC1.TCCRA.WGM = .phase_pwm8; TC1.TCCRB = { CS: .div64 }; }
+        if pin == 3 || pin == 11 { TC2.TCCRA.WGM = .phase_pwm; TC2.TCCRB = { CS: 4 }; }       -- 64 too
         if pin == 5 || pin == 6 { hal_start(); }
         pin_output(pin);
     }
@@ -127,11 +194,11 @@ constexpr(runa: arch == avr) {
         -- 0 and 255 are the pin itself, without the peak of the timer
         let on := duty != 0 && duty != 255;
         if !on { pin_write(pin, duty != 0); }
-        @for |p, control, bit, compare| in (|3, 0xB0, 5, 0xB4|, |5, 0x44, 5, 0x48|, |6, 0x44, 7, 0x47|,
-                                            |9, 0x80, 7, 0x88|, |10, 0x80, 5, 0x8A|, |11, 0xB0, 7, 0xB3|) {
+        @for |p, timer, output, compare, size| in (|3, TC2, COMB, OCRB, uint8|, |5, TC0, COMB, OCRB, uint8|, |6, TC0, COMA, OCRA, uint8|,
+                                                   |9, TC1, COMA, OCRA, uint16|, |10, TC1, COMB, OCRB, uint16|, |11, TC2, COMA, OCRA, uint8|) {
             if pin == $p {
-                if on { reg[mem, $compare, 8] = duty as int8; reg[mem, $control, 8, $bit..=$bit] = 0b1; }
-                else { reg[mem, $control, 8, $bit..=$bit] = 0b0; }
+                if on { $timer.$compare = duty as $size; $timer.TCCRA.$output = .pwm; }
+                else { $timer.TCCRA.$output = .off; }
             }
         }
     }
@@ -141,66 +208,67 @@ constexpr(runa: arch == avr) {
         if sda != 18 || scl != 19 : return false;
         wire_start(sda);
         wire_start(scl);
-        reg[mem, 0xB9, 8] = 0;
-        reg[mem, 0xB8, 8] = .(8000 / khz - 8) as int8;
-        reg[mem, 0xBC, 8] = 4;
+        TWI.TWSR = {};
+        TWI.TWBR = .(8000 / khz - 8) as uint8;
+        TWI.TWCR = { TWEN: true };
         return true;
     }
-    void uno_twi = fn(uint8 order) {
-        reg[mem, 0xBC, 8] = order as int8;
+    -- Every order starts by cleaning TWINT, that comes back when it's done
+    void uno_twi = fn(UnoTwcr order) {
+        TWI.TWCR = order;
         let tries := 0;
-        while reg[mem, 0xBC, 8, 7..=7].* == 0 && tries < 5000 { tries++; }
+        while !TWI.TWCR.TWINT && tries < 5000 { tries++; }
     }
-    void hal_twi_begin = fn() { uno_twi(0xA4 as uint8); }
+    void hal_twi_begin = fn() { uno_twi(UnoTwcr { TWINT: true, TWSTA: true, TWEN: true }); }
     void hal_twi_end   = fn() {
-        reg[mem, 0xBC, 8] = -108;                               -- 0x94
+        TWI.TWCR = { TWINT: true, TWSTO: true, TWEN: true };
         let tries := 0;
-        while reg[mem, 0xBC, 8, 4..=4].* != 0 && tries < 5000 { tries++; }
+        while TWI.TWCR.TWSTO && tries < 5000 { tries++; }
     }
     bool hal_twi_out   = fn(uint8 v) {
-        reg[mem, 0xBB, 8] = v as int8;
-        uno_twi(0x84 as uint8);
-        let state := reg[mem, 0xB9, 8] as uint8 & 0xF8;
-        return state == 0x18 || state == 0x28 || state == 0x40;     -- answered: to the address or to a byte
+        TWI.TWDR = v;
+        uno_twi(UnoTwcr { TWINT: true, TWEN: true });
+        let state := TWI.TWSR.TWS;
+        return state == .address_answered || state == .byte_answered || state == .read_answered;
     }
     uint8 hal_twi_in   = fn(bool more) {
-        if more { uno_twi(0xC4 as uint8); } else { uno_twi(0x84 as uint8); }
-        reg[mem, 0xBB, 8] as uint8
+        uno_twi(UnoTwcr { TWINT: true, TWEA: more, TWEN: true });
+        TWI.TWDR
     }
 
     -- SPI: 13 is SCK, 11 MOSI, 12 MISO. Mode 0, the first bit is the highest.
     void hal_spi_start = fn(uint32 hz) {
         pin_output(10); pin_output(11); pin_output(13); pin_input(12);
-        reg[mem, 0x4D, 8] = 1;
-        if hz >= 8000000 { reg[mem, 0x4C, 8] = 0x50; }
-        else { if hz >= 2000000 { reg[mem, 0x4C, 8] = 0x51; }
-        else { if hz >= 500000 { reg[mem, 0x4C, 8] = 0x52; }
-        else { reg[mem, 0x4C, 8] = 0x53; reg[mem, 0x4D, 8] = 0; } } }
+        SPI.SPSR = { SPI2X: true };                             -- twice what SPR says
+        if hz >= 8000000 { SPI.SPCR = { SPE: true, MSTR: true, SPR: .div4 }; }
+        else if hz >= 2000000 { SPI.SPCR = { SPE: true, MSTR: true, SPR: .div16 }; }
+        else if hz >= 500000 { SPI.SPCR = { SPE: true, MSTR: true, SPR: .div64 }; }
+        else { SPI.SPCR = { SPE: true, MSTR: true, SPR: .div128 }; SPI.SPSR = {}; }
     }
     uint8 hal_spi_byte = fn(uint8 v) {
-        reg[mem, 0x4E, 8] = v as int8;
-        while reg[mem, 0x4D, 8, 7..=7].* == 0 {}
-        reg[mem, 0x4E, 8] as uint8
+        SPI.SPDR = v;
+        while !SPI.SPSR.SPIF {}
+        SPI.SPDR
     }
     -- The next byte is ready while the last one goes
     void hal_spi_write = fn(byte* data, int count) {
         let at := data as uint8*;
         let left := count;
         while left > 0 {
-            reg[mem, 0x4E, 8] = at.* as int8;
+            SPI.SPDR = at.*;
             at = at + 1;
             left -= 1;
-            while .(reg[mem, 0x4D, 8] as int8) >= 0 {}                   -- SPIF is the sign
+            while !SPI.SPSR.SPIF {}
         }
-        let _r := reg[mem, 0x4E, 8] as int8;
+        let _r := SPI.SPDR.*;
     }
     void hal_spi_exchange = fn(byte* data, int count) {
         let at := data as uint8*;
         let left := count;
         while left > 0 {
-            reg[mem, 0x4E, 8] = at.* as int8;
-            while .(reg[mem, 0x4D, 8] as int8) >= 0 {}
-            at.* = reg[mem, 0x4E, 8] as uint8;
+            SPI.SPDR = at.*;
+            while !SPI.SPSR.SPIF {}
+            at.* = SPI.SPDR;
             at = at + 1;
             left -= 1;
         }
