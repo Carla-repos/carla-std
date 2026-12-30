@@ -42,8 +42,21 @@ constexpr(runa: os == Windows) {
     extern int32 RemoveDirectoryA = fn(byte* name);
 }
 
+-- In a page the files are of localStorage: they stay for the next time, and all of them have some 5 MB
+constexpr(runa: arch == "wasm64") {
+    extern int carla_web_open = fn(byte* name, int mode);
+    extern int carla_web_file_read = fn(int handle, byte* to, ulong bytes);
+    extern int carla_web_file_write = fn(int handle, byte* from, ulong bytes);
+    extern int carla_web_seek = fn(int handle, int where, int from);
+    extern int carla_web_close = fn(int handle);
+    extern int carla_web_remove = fn(byte* name, int folder);
+    extern int carla_web_rename = fn(byte* from, byte* to);
+    extern int carla_web_folder = fn(byte* name);
+}
+
 -- On an error these return less than 0.
 int file_open_raw = fn(byte* name, file_mode mode) {
+    constexpr(runa: arch == "wasm64") { return carla_web_open(name, mode as int); }
     constexpr(runa: os == Windows) {
         let access := 0x80000000 as uint32;
         let what := 3 as uint32;                        -- it has to exist
@@ -70,6 +83,7 @@ int file_open_raw = fn(byte* name, file_mode mode) {
 }
 
 int file_read_raw = fn(int handle, byte* to, ulong bytes) {
+    constexpr(runa: arch == "wasm64") { return carla_web_file_read(handle, to, bytes); }
     constexpr(runa: os == Windows) {
         let size := bytes;
         if size > 0x40000000 { size = 0x40000000 as ulong; }
@@ -85,6 +99,7 @@ int file_read_raw = fn(int handle, byte* to, ulong bytes) {
 }
 
 int file_write_raw = fn(int handle, byte* from, ulong bytes) {
+    constexpr(runa: arch == "wasm64") { return carla_web_file_write(handle, from, bytes); }
     constexpr(runa: os == Windows) {
         let size := bytes;
         if size > 0x40000000 { size = 0x40000000 as ulong; }
@@ -100,6 +115,7 @@ int file_write_raw = fn(int handle, byte* from, ulong bytes) {
 }
 
 int file_seek_raw = fn(int handle, int where, file_from from) {
+    constexpr(runa: arch == "wasm64") { return carla_web_seek(handle, where, from as int); }
     constexpr(runa: os == Windows) {
         let now := 0 as int64;
         if SetFilePointerEx(handle as ulong, where as int64, &now, from as uint32) == 0 { return -1; }
@@ -113,6 +129,7 @@ int file_seek_raw = fn(int handle, int where, file_from from) {
 }
 
 int file_close_raw = fn(int handle) {
+    constexpr(runa: arch == "wasm64") { return carla_web_close(handle); }
     constexpr(runa: os == Windows) { return CloseHandle(handle as ulong) as int - 1; }
     constexpr(runa: os == Darwin) { return syscall! 0x6(handle); }
     constexpr(runa: os == Linux or os == "android") {
@@ -123,6 +140,7 @@ int file_close_raw = fn(int handle) {
 
 -- `folder`: 1 to remove an empty folder
 int file_remove_raw = fn(byte* name, int folder) {
+    constexpr(runa: arch == "wasm64") { return carla_web_remove(name, folder); }
     constexpr(runa: os == Windows) {
         if folder == 1 { return .(RemoveDirectoryA(name) as int) - 1; }
         return .(DeleteFileA(name) as int) - 1;
@@ -138,6 +156,7 @@ int file_remove_raw = fn(byte* name, int folder) {
 }
 
 int file_rename_raw = fn(byte* from, byte* to) {
+    constexpr(runa: arch == "wasm64") { return carla_web_rename(from, to); }
     constexpr(runa: os == Windows) { return .(MoveFileExA(from, to, 3 as uint32) as int) - 1; }
     constexpr(runa: os == Darwin) { return syscall! 0x80(from, to); }
     constexpr(runa: os == Linux or os == "android") {
@@ -147,6 +166,7 @@ int file_rename_raw = fn(byte* from, byte* to) {
 }
 
 int file_folder_raw = fn(byte* name) {
+    constexpr(runa: arch == "wasm64") { return carla_web_folder(name); }
     constexpr(runa: os == Windows) { return .(CreateDirectoryA(name, 0 as ulong) as int) - 1; }
     constexpr(runa: os == Darwin) { return syscall! 0x88(name, 493); }
     constexpr(runa: os == Linux or os == "android") {

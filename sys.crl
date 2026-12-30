@@ -11,6 +11,13 @@
     constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
     {   extern int esp_rom_output_tx_one_char = fn(byte c); }
 
+    -- The web (wasm64): what the page gives (carla.js, of Morgana)
+    constexpr(runa: arch == "wasm64") {
+        extern void carla_web_write = fn(int fd, byte* data, uint size);
+        extern int carla_web_read = fn(int fd, byte* to, uint size);
+        extern void carla_web_exit = fn(int code);
+    }
+
     extern int32 ReadFile = fn(ulong file, byte* data, uint32 size, uint32* done, ulong overlapped);
     extern void ExitProcess = fn(uint32 code);
 }
@@ -53,6 +60,9 @@ void write = fn(int fd, byte* data, uint size) {
         uint i = 0 as uint;
         while i < size { _ = esp_rom_output_tx_one_char(data[i]); i++; }
     }
+
+    constexpr(runa: arch == "wasm64")
+    {   carla_web_write(fd, data, size); }
 }
 
 int read = fn(int fd, byte* buf, uint size) {
@@ -84,4 +94,8 @@ int read = fn(int fd, byte* buf, uint size) {
 
     constexpr(runa: arch == aarch64 and os == Darwin)
     {   return syscall! 0x3(fd, buf, size); }
+
+    -- a page has no input: end of file
+    constexpr(runa: arch == "wasm64")
+    {   return carla_web_read(fd, buf, size); }
 }

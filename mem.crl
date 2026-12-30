@@ -4,6 +4,7 @@
 --   memcpy(to, text)           the bytes of a `string`, `heap_string` or `c_strz`
 --
 -- All of them end in one of the `mem_*`, which work on `byte*`:
+--   wasm64               the instructions of wasm for a copy and a fill, and words of 8
 --   x86_64 and aarch64   blocks of 64 bytes (`uint512`: SSE2 on x86_64), then words of 8
 --                        and the searches look at 16 bytes at a time, with SSE2 or NEON
 --   llvm                 plain loops, which it knows and turns into vectors or `memcpy`
@@ -28,7 +29,13 @@ int mem_first = fn(uint64 mark) {
     at
 }
 
+constexpr(runa: arch == "wasm64") {
+    extern void __wasm_copy = fn(byte* to, byte* from, ulong bytes);
+    extern void __wasm_set = fn(byte* to, int32 value, ulong bytes);
+}
+
 void mem_copy = fn(byte* to, byte* from, ulong bytes) {
+    constexpr(runa: arch == "wasm64") { __wasm_copy(to, from, bytes); return; }
     let i := 0 as ulong;
     constexpr(runa: arch == x86_64 or arch == aarch64) {
         while i + 64 <= bytes {
@@ -56,6 +63,7 @@ void mem_copy = fn(byte* to, byte* from, ulong bytes) {
 
 -- `to` and `from` can overlap.
 void mem_move = fn(byte* to, byte* from, ulong bytes) {
+    constexpr(runa: arch == "wasm64") { __wasm_copy(to, from, bytes); return; }
     let far := to as ulong - from as ulong;
     if far >= bytes { mem_copy(to, from, bytes); return; }
 
@@ -74,6 +82,7 @@ void mem_move = fn(byte* to, byte* from, ulong bytes) {
 }
 
 void mem_fill = fn(byte* to, byte value, ulong bytes) {
+    constexpr(runa: arch == "wasm64") { __wasm_set(to, value as int32, bytes); return; }
     let i := 0 as ulong;
     constexpr(runa: arch == x86_64 or arch == aarch64) {
         let pattern := .(value as uint8 as uint64) * LOW as uint64;
@@ -95,7 +104,7 @@ void mem_fill = fn(byte* to, byte value, ulong bytes) {
 
 bool mem_same_rest = fn(byte* a, byte* b, ulong bytes) {
     let i := 0 as ulong;
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         while i + 32 <= bytes {
             let x := .(a + i) as uint64*;
             let y := .(b + i) as uint64*;
@@ -118,7 +127,7 @@ bool mem_same_rest = fn(byte* a, byte* b, ulong bytes) {
 
 -- What is different almost always is at the start: this part goes where it's called
 bool mem_same = fn(byte* a, byte* b, ulong bytes) {
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         if bytes >= 8 { if .(a as uint64*).* != .(b as uint64*).* : return false; }
     }
     return mem_same_rest(a, b, bytes);
@@ -127,7 +136,7 @@ bool mem_same = fn(byte* a, byte* b, ulong bytes) {
 -- Below 0, 0 or above 0, as unsigned bytes.
 int mem_order = fn(byte* a, byte* b, ulong bytes) {
     let i := 0 as ulong;
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         while i + 8 <= bytes {
             if .(.(a + i) as uint64*).* != .(.(b + i) as uint64*).* : break;
             i += 8;
@@ -273,7 +282,7 @@ ulong mem_index_set = fn(byte* at, byte_set* set, ulong bytes) {
 -- Where `value` is, or `bytes` when it isn't there.
 ulong mem_index = fn(byte* at, byte value, ulong bytes) {
     let i := 0 as ulong;
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         let m_low := LOW as uint64;
         let m_high := HIGH as uint64;
         let m_all := 0xFFFFFFFFFFFFFFFF as uint64;
@@ -283,11 +292,13 @@ ulong mem_index = fn(byte* at, byte value, ulong bytes) {
             let mark := ZERO_BYTES(x);
             if mark != 0 : return i + mem_first(mark) as ulong;
             i += 8;
-            -- it isn't near
-            if i + 16 <= bytes {
-                if var there, found := vector_index(at, i, bytes - 16, pattern); true {
-                    if found : return there;
-                    i = there;
+            constexpr(runa: arch == x86_64 or arch == aarch64) {
+                -- it isn't near
+                if i + 16 <= bytes {
+                    if var there, found := vector_index(at, i, bytes - 16, pattern); true {
+                        if found : return there;
+                        i = there;
+                    }
                 }
             }
         }
@@ -313,7 +324,7 @@ ulong mem_last = fn(byte* at, byte value, ulong bytes) {
 -- time is safe once the address is aligned.
 ulong mem_length = fn(byte* text) {
     let n := 0 as ulong;
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         let m_low := LOW as uint64;
         let m_high := HIGH as uint64;
         let m_all := 0xFFFFFFFFFFFFFFFF as uint64;

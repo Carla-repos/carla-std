@@ -12,7 +12,65 @@ constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
     extern void free = fn(byte* ptr);
 }
 
+-- The web: nobody else gives memory there, so this is all of it. A block has 16 bytes before it, with its class: 4 for each
+-- power of 2, from 80 bytes on. The ones that came back wait in a list of their class, and the first bytes of the heap have
+-- these lists and, after them, where what nobody used yet starts.
+constexpr(runa: arch == "wasm64") {
+    extern uint __wasm_heap_base = fn();
+    extern int __wasm_memory_size = fn();
+    extern int __wasm_memory_grow = fn(int pages);
+    extern void __wasm_fill = fn(byte* to, int32 value, uint bytes);
+    extern int __wasm_clz = fn(uint n);
+
+    byte* web_alloc = fn(uint size) {
+        let lists := __wasm_heap_base() as uint*;
+        let last := size + 15;
+        if last < 64 { last = 64 as uint; }
+        let high := 61 - __wasm_clz(last);
+        let part := .(last >> .(high as uint)) as int & 3;
+        let class := high * 4 + part;
+        let room := .(.(part + 5) as uint) << .(high as uint);
+
+        let old := lists[class];
+        if old != 0 {
+            let block := old as uint*;
+            lists[class] = block[1];
+            let user := .(old + 16) as byte*;
+            __wasm_fill(user, 0 as int32, room - 16);
+            return user;
+        }
+        let at := lists[256];
+        if at == 0 { at = lists as uint + 2064; }
+        let end := at + room;
+        let have := __wasm_memory_size();
+        let pages := .(.(end + 65535) >> 16) as int - have;
+        if pages > 0 {
+            -- some more, so that it doesn't grow all the time
+            let more := pages + have / 4;
+            if __wasm_memory_grow(more) < 0 { if __wasm_memory_grow(pages) < 0 { return 0 as byte*; } }
+        }
+        lists[256] = end;
+        let block := at as uint*;
+        block[0] = class as uint;
+        .(at + 16) as byte*
+    }
+    void web_free = fn(byte* user) {
+        if user as uint == 0 : return;
+        let lists := __wasm_heap_base() as uint*;
+        let at := user as uint - 16;
+        let block := at as uint*;
+        let class := block[0];
+        block[1] = lists[class];
+        lists[class] = at;
+    }
+    -- For the page, that puts its texts there
+    export byte* carla_web_alloc = fn(uint size) { web_alloc(size) }
+}
+
 byte* alloc = fn(ulong size) {
+    constexpr(runa: arch == "wasm64")
+    {   return web_alloc(size as uint); }
+
     constexpr(runa: os == Linux and arch == x86_64) {
         let total := size + 8;
         let addr  := syscall! 0x9(0, total, 3, 0x22, -1, 0) as uint;
@@ -79,6 +137,9 @@ byte* alloc = fn(ulong size) {
 }
 
 void dump = fn(byte *ptr) {
+    constexpr(runa: arch == "wasm64")
+    {   web_free(ptr); }
+
     constexpr(runa: os == Linux and arch == x86_64) {
         let raw  := ptr as uint;
         let addr := raw - 8;

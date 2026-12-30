@@ -1,4 +1,4 @@
--- Time, in Linux, Android, macOS and Windows.
+-- Time, in Linux, Android, macOS, Windows and the web.
 --
 --     let start := clock.now();  ...  start.elapsed_ms()
 --     sleep_ms(20);
@@ -11,8 +11,15 @@ constexpr(runa: os == Windows) {
     extern void Sleep = fn(uint32 ms);
 }
 
+constexpr(runa: arch == "wasm64") {
+    extern int64 carla_web_clock = fn();
+    extern int64 carla_web_unix = fn();
+    extern void carla_web_sleep = fn(int64 ns);
+}
+
 -- Nanoseconds since some moment, that never go back: only for differences.
 int64 clock_ns = fn() {
+    constexpr(runa: arch == "wasm64") { return carla_web_clock(); }
     constexpr(runa: os == Windows) {
         let ticks := 0 as int64;
         let each := 1 as int64;
@@ -38,6 +45,7 @@ int64 clock_ns = fn() {
 
 -- Nanoseconds since 1970, UTC.
 int64 unix_ns = fn() {
+    constexpr(runa: arch == "wasm64") { return carla_web_unix(); }
     constexpr(runa: os == Windows) {
         let time := 0 as uint64;                    -- 100 ns since 1601
         GetSystemTimeAsFileTime(&time);
@@ -59,6 +67,8 @@ int64 unix_seconds = fn() { unix_ns() / 1000000000 }
 
 void sleep_ns = fn(int64 ns) {
     if ns <= 0 : return;
+    -- a page does nothing else while it waits: there, use a timer
+    constexpr(runa: arch == "wasm64") { carla_web_sleep(ns); }
     constexpr(runa: os == Windows) { Sleep(.(.(ns + 999999) / 1000000) as uint32); }
     constexpr(runa: os == Darwin) {
         let time := .[int64; 2] { ns / 1000000000, ns % 1000000000 / 1000 };

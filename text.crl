@@ -60,7 +60,7 @@ uint64 text_hash = fn(byte* at, ulong bytes) {
     let prime := 0x100000001B3 as uint64;
     let h := 0x4BF29CE484222325 as uint64 ^ bytes as uint64;
     let i := 0 as ulong;
-    constexpr(runa: arch == x86_64 or arch == aarch64) {
+    constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
         while i + 8 <= bytes {
             h = .(h ^ .(.(at + i) as uint64*).*) * prime;
             h = h ^ .(h >> 32);

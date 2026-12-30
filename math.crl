@@ -64,7 +64,9 @@ float64 math_round = fn(float64 x) {
     return t;
 }
 
+constexpr(runa: arch == "wasm64") { extern float64 __wasm_sqrt = fn(float64 x); }
 float64 math_sqrt = fn(float64 x) {
+    constexpr(runa: arch == "wasm64") { return __wasm_sqrt(x); }
     if !.(x > 0.0) { if x == 0.0 { return x; } return .(x - x) / .(x - x); }
     let bits := math_bits(x);
     if bits >= 0x7FF0000000000000 as uint64 : return x;
