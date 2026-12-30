@@ -10,7 +10,7 @@
 -- function runs its `defer`s and returns zero.
 
 constexpr(runa: arch ~= avr) { @outside { ..@import("sys"); } }
-constexpr(runa: arch == xtensa_lx7) { @outside { extern void abort = fn(); } }
+constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { @outside { extern void abort = fn(); } }
 
 void say = fn(c_strz text) {
     constexpr(runa: arch ~= avr) {
@@ -28,7 +28,7 @@ export void __carla_panic = fn(c_strz why, c_strz place) {
         constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE7(101); }
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x5E(101); }
     }
-    constexpr(runa: arch == xtensa_lx7) { abort(); }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { abort(); }
     constexpr(runa: arch == avr) { reg[mem, 0x5F, 8, 7..=7] = 0b0; }
     while true {}
 }

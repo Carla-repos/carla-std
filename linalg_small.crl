@@ -1,0 +1,187 @@
+-- Vectors, matrices and turns of a fixed size, that are values: no memory of the heap, and nothing to free. For graphics, games
+-- and robots; for any other size there is `linalg`.
+--
+--   vec2 vec3 vec4     float64, and vec2f vec3f vec4f of float32
+--                      init filled  at set  add sub times over scaled negated  dot norm normalized distance mix near
+--                      vec2.cross -> a number   vec3.cross -> a vector
+--   mat3 mat4          (mat3f mat4f)  identity zeros  at set  add scaled mul mul_vec transposed det inverse near
+--                      mat4: translation scaling rotation(axis, angle) perspective orthographic look_at  move_point move_direction
+--   quat               (quatf)  init identity turn(axis, angle)  mul conjugated norm normalized  rotate  to_mat3 to_mat4  slerp
+--
+-- The items of a matrix go line by line, and a vector is a column: `a.mul(b).mul_vec(v)` does b first. The angles are in radians.
+
+@outside { ..@import("math"); }
+
+@define SMALL_EACH(NAME, F, T, N, VALUE) {
+    NAME F = fn(self, NAME other) { let out := self.*; let o := &other; let a := self as T*; let b := o as T*; let r := &out; let c := r as T*; let i := 0; while i < N { c[i] = VALUE; i++; } return out; }
+}
+-- What the vectors of 2, 3 and 4 have
+@define SMALL_VEC(NAME, T, N) {
+    extend NAME {
+        T at = fn(self, int i) { let c := self as T*; c[i] }
+        void set = fn(self, int i, T v) { let c := self as T*; c[i] = v; }
+        SMALL_EACH(NAME, add, T, N, a[i] + b[i])
+        SMALL_EACH(NAME, sub, T, N, a[i] - b[i])
+        SMALL_EACH(NAME, times, T, N, a[i] * b[i])
+        SMALL_EACH(NAME, over, T, N, a[i] / b[i])
+        NAME scaled = fn(self, T k) { let out := self.*; let r := &out; let c := r as T*; let i := 0; while i < N { c[i] = c[i] * k; i++; } return out; }
+        NAME negated = fn(self) { self.*.scaled(-1.0 as T) }
+        T dot = fn(self, NAME other) { let o := &other; let a := self as T*; let b := o as T*; let s := 0.0 as T; let i := 0; while i < N { s = s + a[i] * b[i]; i++; } return s; }
+        T norm = fn(self) { math_sqrt(self.*.dot(self.*) as float64) as T }
+        -- One without a direction stays as it is
+        NAME normalized = fn(self) { let n := self.*.norm(); if n == 0.0 as T : return self.*; return self.*.scaled(1.0 as T / n); }
+        T distance = fn(self, NAME other) { self.*.sub(other)::norm() }
+        -- From this one (0) to the other (1)
+        NAME mix = fn(self, NAME other, T k) { self.*.scaled(1.0 as T - k)::add(other.scaled(k)) }
+        bool near = fn(self, NAME other, T far) { let d := self.*.sub(other); let p := &d; let c := p as T*; let i := 0; while i < N { if !.(c[i] <= far && c[i] >= 0.0 as T - far) : return false; i++; } return true; }
+    }
+}
+-- And the matrices of 3 and 4
+@define SMALL_MAT(NAME, VEC, T, N, ALL) {
+    extend NAME {
+        NAME identity = fn() { let out := NAME.zeros(); let r := &out; let c := r as T*; let i := 0; while i < N { c[i * N + i] = 1.0 as T; i++; } return out; }
+        T at = fn(self, int line, int column) { let c := self as T*; c[line * N + column] }
+        void set = fn(self, int line, int column, T v) { let c := self as T*; c[line * N + column] = v; }
+        SMALL_EACH(NAME, add, T, ALL, a[i] + b[i])
+        NAME scaled = fn(self, T k) { let out := self.*; let r := &out; let c := r as T*; let i := 0; while i < ALL { c[i] = c[i] * k; i++; } return out; }
+        NAME mul = fn(self, NAME other) {
+            let out := NAME.zeros(); let r := &out; let o := &other; let a := self as T*; let b := o as T*; let c := r as T*; let i := 0;
+            while i < N { let k := 0; while k < N { let v := a[i * N + k]; let j := 0; while j < N { c[i * N + j] = c[i * N + j] + v * b[k * N + j]; j++; } k++; } i++; }
+            return out;
+        }
+        VEC mul_vec = fn(self, VEC v) { let out := v; let r := &out; let o := &v; let a := self as T*; let b := o as T*; let c := r as T*; let i := 0; while i < N { let s := 0.0 as T; let j := 0; while j < N { s = s + a[i * N + j] * b[j]; j++; } c[i] = s; i++; } return out; }
+        NAME transposed = fn(self) { let out := self.*; let r := &out; let a := self as T*; let c := r as T*; let i := 0; while i < N { let j := 0; while j < N { c[j * N + i] = a[i * N + j]; j++; } i++; } return out; }
+        bool near = fn(self, NAME other, T far) { let o := &other; let a := self as T*; let b := o as T*; let i := 0; while i < ALL { let d := a[i] - b[i]; if !.(d <= far && d >= 0.0 as T - far) : return false; i++; } return true; }
+    }
+}
+
+@for |T, vec2, vec3, vec4, mat3, mat4, quat| in (|float64, vec2, vec3, vec4, mat3, mat4, quat|, |float32, vec2f, vec3f, vec4f, mat3f, mat4f, quatf|) {
+
+using $vec2 = |$T `id:"x"`, $T `id:"y"`|;
+using $vec3 = |$T `id:"x"`, $T `id:"y"`, $T `id:"z"`|;
+using $vec4 = |$T `id:"x"`, $T `id:"y"`, $T `id:"z"`, $T `id:"w"`|;
+using $mat3 = |$T, $T, $T, $T, $T, $T, $T, $T, $T|;
+using $mat4 = |$T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T, $T|;
+using $quat = |$T `id:"x"`, $T `id:"y"`, $T `id:"z"`, $T `id:"w"`|;       -- x, y and z are the axis, and w the real part
+
+extend $vec2 {
+    $vec2 init = fn($T x, $T y) { return x, y; }
+    $vec2 filled = fn($T v) { return v, v; }
+    $T cross = fn(self, $vec2 other) { let o := &other; self->0.* * o->1.* - self->1.* * o->0.* }
+}
+extend $vec3 {
+    $vec3 init = fn($T x, $T y, $T z) { return x, y, z; }
+    $vec3 filled = fn($T v) { return v, v, v; }
+    $vec3 cross = fn(self, $vec3 other) { let o := &other; return self->1.* * o->2.* - self->2.* * o->1.*, self->2.* * o->0.* - self->0.* * o->2.*, self->0.* * o->1.* - self->1.* * o->0.*; }
+}
+extend $vec4 {
+    $vec4 init = fn($T x, $T y, $T z, $T w) { return x, y, z, w; }
+    $vec4 filled = fn($T v) { return v, v, v, v; }
+}
+SMALL_VEC($vec2, $T, 2)
+SMALL_VEC($vec3, $T, 3)
+SMALL_VEC($vec4, $T, 4)
+
+extend $mat3 { $mat3 zeros = fn() { let o := 0.0 as $T; return o, o, o, o, o, o, o, o, o; } }
+extend $mat4 { $mat4 zeros = fn() { let o := 0.0 as $T; return o, o, o, o, o, o, o, o, o, o, o, o, o, o, o, o; } }
+SMALL_MAT($mat3, $vec3, $T, 3, 9)
+SMALL_MAT($mat4, $vec4, $T, 4, 16)
+
+extend $mat3 {
+    $mat3 init = fn($vec3 a, $vec3 b, $vec3 c) { let x := &a; let y := &b; let z := &c; return x->0.*, x->1.*, x->2.*, y->0.*, y->1.*, y->2.*, z->0.*, z->1.*, z->2.*; }       -- by lines
+    $T det = fn(self) { let c := self as $T*; c[0] * .(c[4] * c[8] - c[5] * c[7]) - c[1] * .(c[3] * c[8] - c[5] * c[6]) + c[2] * .(c[3] * c[7] - c[4] * c[6]) }
+    -- False, and zeros, if it has none
+    |$mat3, bool| inverse = fn(self) {
+        let c := self as $T*; let d := self.*.det(); if d == 0.0 as $T || d != d : return $mat3.zeros(), false;
+        let k := 1.0 as $T / d;
+        let out := $mat3 {
+            .(c[4] * c[8] - c[5] * c[7]) * k, .(c[2] * c[7] - c[1] * c[8]) * k, .(c[1] * c[5] - c[2] * c[4]) * k,
+            .(c[5] * c[6] - c[3] * c[8]) * k, .(c[0] * c[8] - c[2] * c[6]) * k, .(c[2] * c[3] - c[0] * c[5]) * k,
+            .(c[3] * c[7] - c[4] * c[6]) * k, .(c[1] * c[6] - c[0] * c[7]) * k, .(c[0] * c[4] - c[1] * c[3]) * k };
+        return out, true;
+    }
+}
+
+extend $mat4 {
+    $mat4 init = fn($vec4 a, $vec4 b, $vec4 c, $vec4 d) { let x := &a; let y := &b; let z := &c; let w := &d; return x->0.*, x->1.*, x->2.*, x->3.*, y->0.*, y->1.*, y->2.*, y->3.*, z->0.*, z->1.*, z->2.*, z->3.*, w->0.*, w->1.*, w->2.*, w->3.*; }      -- by lines
+    -- The determinants of 2 x 2 of the two lines above and of the two below: the 12 are in `det` and in `inverse`
+    |$mat4, $T| parts = fn(self) {
+        let c := self as $T*;
+        let a0 := c[0] * c[5] - c[1] * c[4]; let a1 := c[0] * c[6] - c[2] * c[4]; let a2 := c[0] * c[7] - c[3] * c[4]; let a3 := c[1] * c[6] - c[2] * c[5]; let a4 := c[1] * c[7] - c[3] * c[5]; let a5 := c[2] * c[7] - c[3] * c[6];
+        let b0 := c[8] * c[13] - c[9] * c[12]; let b1 := c[8] * c[14] - c[10] * c[12]; let b2 := c[8] * c[15] - c[11] * c[12]; let b3 := c[9] * c[14] - c[10] * c[13]; let b4 := c[9] * c[15] - c[11] * c[13]; let b5 := c[10] * c[15] - c[11] * c[14];
+        let out := $mat4 {
+            c[5] * b5 - c[6] * b4 + c[7] * b3, c[2] * b4 - c[1] * b5 - c[3] * b3, c[13] * a5 - c[14] * a4 + c[15] * a3, c[10] * a4 - c[9] * a5 - c[11] * a3,
+            c[6] * b2 - c[4] * b5 - c[7] * b1, c[0] * b5 - c[2] * b2 + c[3] * b1, c[14] * a2 - c[12] * a5 - c[15] * a1, c[8] * a5 - c[10] * a2 + c[11] * a1,
+            c[4] * b4 - c[5] * b2 + c[7] * b0, c[1] * b2 - c[0] * b4 - c[3] * b0, c[12] * a4 - c[13] * a2 + c[15] * a0, c[9] * a2 - c[8] * a4 - c[11] * a0,
+            c[5] * b1 - c[4] * b3 - c[6] * b0, c[0] * b3 - c[1] * b1 + c[2] * b0, c[13] * a1 - c[12] * a3 - c[14] * a0, c[8] * a3 - c[9] * a1 + c[10] * a0 };
+        return out, a0 * b5 - a1 * b4 + a2 * b3 + a3 * b2 - a4 * b1 + a5 * b0;
+    }
+    $T det = fn(self) { if var _all, d := self.*.parts(); true { return d; } 0.0 as $T }
+    |$mat4, bool| inverse = fn(self) {
+        if var all, d := self.*.parts(); true { if d != 0.0 as $T && d == d : return all.scaled(1.0 as $T / d), true; }
+        return $mat4.zeros(), false;
+    }
+
+    $mat4 translation = fn($vec3 by) { let v := &by; let out := $mat4.identity(); out.set(0, 3, v->0.*); out.set(1, 3, v->1.*); out.set(2, 3, v->2.*); return out; }
+    $mat4 scaling = fn($vec3 by) { let v := &by; let out := $mat4.identity(); out.set(0, 0, v->0.*); out.set(1, 1, v->1.*); out.set(2, 2, v->2.*); return out; }
+    -- To the left, when the axis points to who looks
+    $mat4 rotation = fn($vec3 axis, $T angle) { $quat.turn(axis, angle)::to_mat4() }
+    -- As OpenGL: looks to -z, and what is seen goes to -1..1. `high` is the angle from below to above, and `shape` width / height.
+    $mat4 perspective = fn($T high, $T shape, $T close, $T far) {
+        let f := 1.0 as $T / .(math_tan(.(high as float64) / 2.0) as $T); let out := $mat4.zeros();
+        out.set(0, 0, f / shape); out.set(1, 1, f); out.set(2, 2, .(far + close) / .(close - far)); out.set(2, 3, far * close * 2.0 as $T / .(close - far)); out.set(3, 2, -1.0 as $T);
+        return out;
+    }
+    $mat4 orthographic = fn($T left, $T right, $T bottom, $T top, $T close, $T far) {
+        let two := 2.0 as $T; let out := $mat4.identity();
+        out.set(0, 0, two / .(right - left)); out.set(1, 1, two / .(top - bottom)); out.set(2, 2, two / .(close - far));
+        out.set(0, 3, .(left + right) / .(left - right)); out.set(1, 3, .(bottom + top) / .(bottom - top)); out.set(2, 3, .(close + far) / .(close - far));
+        return out;
+    }
+    $mat4 look_at = fn($vec3 eye, $vec3 target, $vec3 up) {
+        let back := eye.sub(target)::normalized(); let side := up.cross(back)::normalized(); let top := back.cross(side); let out := $mat4.identity(); let zero := 0.0 as $T; let i := 0;
+        while i < 3 { out.set(0, i, side.at(i)); out.set(1, i, top.at(i)); out.set(2, i, back.at(i)); i++; }
+        out.set(0, 3, zero - side.dot(eye)); out.set(1, 3, zero - top.dot(eye)); out.set(2, 3, zero - back.dot(eye));
+        return out;
+    }
+    -- A point moves with everything, and is divided by its w; a direction only turns and changes its size
+    $vec3 move_point = fn(self, $vec3 p) {
+        let v := &p; let r := self.*.mul_vec($vec4.init(v->0.*, v->1.*, v->2.*, 1.0 as $T)); let o := &r; let w := o->3.*;
+        if w == 1.0 as $T || w == 0.0 as $T : return o->0.*, o->1.*, o->2.*;
+        return o->0.* / w, o->1.* / w, o->2.* / w;
+    }
+    $vec3 move_direction = fn(self, $vec3 p) { let v := &p; let r := self.*.mul_vec($vec4.init(v->0.*, v->1.*, v->2.*, 0.0 as $T)); let o := &r; return o->0.*, o->1.*, o->2.*; }
+}
+
+extend $quat {
+    $quat init = fn($T x, $T y, $T z, $T w) { return x, y, z, w; }
+    $quat identity = fn() { let o := 0.0 as $T; return o, o, o, 1.0 as $T; }
+    $quat turn = fn($vec3 axis, $T angle) { let half := .(angle as float64) / 2.0; let v := axis.normalized()::scaled(math_sin(half) as $T); let p := &v; return p->0.*, p->1.*, p->2.*, math_cos(half) as $T; }
+    -- First the other, and then this one
+    $quat mul = fn(self, $quat other) {
+        let b := &other; let x := self->0.*; let y := self->1.*; let z := self->2.*; let w := self->3.*;
+        return w * b->0.* + x * b->3.* + y * b->2.* - z * b->1.*, w * b->1.* - x * b->2.* + y * b->3.* + z * b->0.*, w * b->2.* + x * b->1.* - y * b->0.* + z * b->3.*, w * b->3.* - x * b->0.* - y * b->1.* - z * b->2.*;
+    }
+    $quat conjugated = fn(self) { let o := 0.0 as $T; return o - self->0.*, o - self->1.*, o - self->2.*, self->3.*; }
+    $T dot = fn(self, $quat other) { let b := &other; self->0.* * b->0.* + self->1.* * b->1.* + self->2.* * b->2.* + self->3.* * b->3.* }
+    $T norm = fn(self) { math_sqrt(self.*.dot(self.*) as float64) as $T }
+    $quat normalized = fn(self) { let n := self.*.norm(); if n == 0.0 as $T : return $quat.identity(); return self->0.* / n, self->1.* / n, self->2.* / n, self->3.* / n; }
+    $vec3 rotate = fn(self, $vec3 v) {
+        let u := $vec3.init(self->0.*, self->1.*, self->2.*); let t := u.cross(v)::scaled(2.0 as $T);
+        return v.add(t.scaled(self->3.*))::add(u.cross(t));
+    }
+    $mat3 to_mat3 = fn(self) {
+        let x := self->0.*; let y := self->1.*; let z := self->2.*; let w := self->3.*; let one := 1.0 as $T; let two := 2.0 as $T;
+        return one - two * .(y * y + z * z), two * .(x * y - z * w), two * .(x * z + y * w), two * .(x * y + z * w), one - two * .(x * x + z * z), two * .(y * z - x * w), two * .(x * z - y * w), two * .(y * z + x * w), one - two * .(x * x + y * y);
+    }
+    $mat4 to_mat4 = fn(self) { let m := self.*.to_mat3(); let out := $mat4.identity(); let i := 0; while i < 9 { out.set(i / 3, i % 3, m.at(i / 3, i % 3)); i++; } return out; }
+    -- From this turn (0) to the other (1), by the shorter way and always as fast
+    $quat slerp = fn(self, $quat other, $T k) {
+        let c := self.*.dot(other); let sign := 1.0 as $T; if c < 0.0 as $T { sign = -1.0 as $T; c = 0.0 as $T - c; }
+        let a := 1.0 as $T - k; let b := k;
+        if c < 0.9995 as $T { let angle := math_acos(c as float64); let s := math_sin(angle); a = .(math_sin(.(a as float64) * angle) / s) as $T; b = .(math_sin(.(b as float64) * angle) / s) as $T; }
+        b = b * sign; let o := &other; let out := $quat { a * self->0.* + b * o->0.*, a * self->1.* + b * o->1.*, a * self->2.* + b * o->2.*, a * self->3.* + b * o->3.* };
+        return out.normalized();
+    }
+}
+}

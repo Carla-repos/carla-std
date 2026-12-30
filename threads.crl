@@ -27,13 +27,13 @@
 
 -- The name of this import is the error of the chips without threads
 constexpr(runa: os ~= Linux and os ~= Windows and os ~= Darwin and os ~= "android") {
-    constexpr(runa: arch ~= xtensa_lx7) { ..@import("(nothing: this chip has no threads, only `atomic!`)"); }
+    constexpr(runa: arch ~= xtensa_lx6 and arch ~= xtensa_lx7) { ..@import("(nothing: this chip has no threads, only `atomic!`)"); }
 }
 
 @outside {
     ..@import("memory");
     ..@import("sys");
-    constexpr(runa: arch == xtensa_lx7) { ..@import("freertos"); }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { ..@import("freertos"); }
 }
 
 constexpr(runa: os == Windows) {
@@ -62,7 +62,7 @@ constexpr(runa: os == Darwin) {
     extern int32 pthread_threadid_np = fn(uint id, uint64* number);
     extern int32 sched_yield = fn();
 }
-constexpr(runa: arch == xtensa_lx7) {
+constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
     extern int xTaskCreatePinnedToCore = fn(fn_ref work, c_strz name, uint32 stack, byte* arg, uint32 priority, uint* id, int core);
     extern void vTaskDelete = fn(byte* task);
     extern byte* xTaskGetCurrentTaskHandle = fn();
@@ -91,7 +91,7 @@ constexpr(runa: os ~= Windows) {
             let r := syscall! 0x203(1, at, was, us);            -- __ulock_wait, compare and wait
             return r != -60;
         }
-        constexpr(runa: arch == xtensa_lx7) {                   -- looks again in the next tick
+        constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {                   -- looks again in the next tick
             if atomic! load(at) == was { vTaskDelay(1 as uint32); }
             return true;
         }
@@ -124,7 +124,7 @@ int64 thread_clock = fn() {
         let _r := syscall! 0x74(&now, 0, &ticks);
         return ticks / 3 * 125 + ticks % 3 * 125 / 3;
     }
-    constexpr(runa: arch == xtensa_lx7) { return 0 as int64; }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { return 0 as int64; }
     constexpr(runa: os == Windows) { return 0 as int64; }
 }
 
@@ -149,7 +149,7 @@ int cores = fn() {
         if n < 1 : return 1;
         return n as int;
     }
-    constexpr(runa: arch == xtensa_lx7) { return 2; }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { return 2; }
 }
 
 uint64 thread_id = fn() {
@@ -159,7 +159,7 @@ uint64 thread_id = fn() {
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return .(syscall! 0xB2()) as uint64; }
     }
     constexpr(runa: os == Darwin) { let n := 0 as uint64; let _r := pthread_threadid_np(0 as uint, &n); return n; }
-    constexpr(runa: arch == xtensa_lx7) { return xTaskGetCurrentTaskHandle() as uint as uint64; }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { return xTaskGetCurrentTaskHandle() as uint as uint64; }
 }
 
 -- Lets another one use this core
@@ -170,7 +170,7 @@ void thread_yield = fn() {
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x7C(); }
     }
     constexpr(runa: os == Darwin) { let _r := sched_yield(); }
-    constexpr(runa: arch == xtensa_lx7) { vTaskDelay(1 as uint32); }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { vTaskDelay(1 as uint32); }
 }
 
 -- ------------------------------------------------------------------------------------- the lock
@@ -244,12 +244,12 @@ constexpr(runa: os ~= Windows) {
             let was := atomic! load(at);
             m.*.unlock();
             let ok := true;
-            constexpr(runa: arch == xtensa_lx7) {
+            constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
                 let left := ms / 10 + 1;
                 while left > 0 && atomic! load(at) == was { vTaskDelay(1 as uint32); left -= 1; }
                 ok = atomic! load(at) != was;
             }
-            constexpr(runa: arch ~= xtensa_lx7) { ok = thread_sleep(at, was, .(ms as int64) * 1000000); }
+            constexpr(runa: arch ~= xtensa_lx6 and arch ~= xtensa_lx7) { ok = thread_sleep(at, was, .(ms as int64) * 1000000); }
             let _d := atomic! sub(sleepers, 1, .monotonic);
             m.*.lock();
             return ok;
@@ -365,7 +365,7 @@ constexpr(runa: os ~= Windows) {
     }
 }
 
-constexpr(runa: os == Windows or arch == xtensa_lx7) {
+constexpr(runa: os == Windows or arch == xtensa_lx6 or arch == xtensa_lx7) {
     using semaphore = |mutex, signal, int|;
     extend semaphore {
         semaphore init = fn(int n) { return mutex.init(), signal.init(), n; }
@@ -393,7 +393,7 @@ constexpr(runa: os == Windows or arch == xtensa_lx7) {
         }
     }
 }
-constexpr(runa: os ~= Windows and arch ~= xtensa_lx7) {
+constexpr(runa: os ~= Windows and arch ~= xtensa_lx6 and arch ~= xtensa_lx7) {
     using semaphore = |uint64|;         -- how many can go in, and in the high half how many wait
     extend semaphore {
         semaphore init = fn(int n) { if n < 0 { return 0 as uint64,; } return n as uint64,; }
@@ -428,7 +428,7 @@ constexpr(runa: os ~= Windows and arch ~= xtensa_lx7) {
 }
 
 -- `wait` goes on when there were as many `done` as `add`
-constexpr(runa: os == Windows or arch == xtensa_lx7) {
+constexpr(runa: os == Windows or arch == xtensa_lx6 or arch == xtensa_lx7) {
     using countdown = |mutex, signal, int|;
     extend countdown {
         countdown init = fn() { return mutex.init(), signal.init(), 0; }
@@ -448,7 +448,7 @@ constexpr(runa: os == Windows or arch == xtensa_lx7) {
         }
     }
 }
-constexpr(runa: os ~= Windows and arch ~= xtensa_lx7) {
+constexpr(runa: os ~= Windows and arch ~= xtensa_lx6 and arch ~= xtensa_lx7) {
     using countdown = |int64|;          -- how many wait, and in the high half how many are left
     extend countdown {
         countdown init = fn() { return 0 as int64,; }
@@ -515,7 +515,7 @@ uint thread_main = fn(byte* place) {
         }
     }
     constexpr(runa: os ~= Linux) { if alone { thread_forget(card); } }
-    constexpr(runa: arch == xtensa_lx7) { vTaskDelete(0 as byte*); }
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { vTaskDelete(0 as byte*); }
     return 0 as uint;
 }
 
@@ -558,7 +558,7 @@ extend thread {
                 let _c := pthread_attr_destroy(options);
                 dump(options);
             }
-            constexpr(runa: arch == xtensa_lx7) {
+            constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
                 let id := 0 as uint;
                 let tries := 0;
                 while !ok && tries < 5 {        -- the stacks of who ended only come back when the core has nothing to do
@@ -572,8 +572,8 @@ extend thread {
         }
     }
     thread start = fn(fn_ref f, generic_ptr arg) {
-        constexpr(runa: arch == xtensa_lx7) { return thread.start(f, arg, 8192 as uint); }
-        constexpr(runa: arch ~= xtensa_lx7) { return thread.start(f, arg, THREAD_STACK as uint); }
+        constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { return thread.start(f, arg, 8192 as uint); }
+        constexpr(runa: arch ~= xtensa_lx6 and arch ~= xtensa_lx7) { return thread.start(f, arg, THREAD_STACK as uint); }
     }
 
     -- False if the system gave no thread
@@ -595,7 +595,7 @@ extend thread {
         }
         constexpr(runa: os == Windows) { let _w := WaitForSingleObject(card->4.*, 0xFFFFFFFF as uint32); let _c := CloseHandle(card->4.*); }
         constexpr(runa: os == Darwin or os == "android") { let _r := pthread_join(card->4.*, 0 as uint); }
-        constexpr(runa: arch == xtensa_lx7) { while atomic! load(card->1) != 2 { vTaskDelay(1 as uint32); } }
+        constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) { while atomic! load(card->1) != 2 { vTaskDelay(1 as uint32); } }
         thread_forget(card);
     }
 

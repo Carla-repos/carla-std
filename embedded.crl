@@ -24,7 +24,7 @@
 --
 -- Made only with them:
 --
---   say  say_line  hear_line                             text in any Serial
+--   say  say_line  say_address  hear_line                text in any Serial
 --   wait_ms                                              with any Clock
 --   i2c_found  i2c_set  i2c_get                          the devices of any I2cBus, and their registers
 --   wire_write  wire_read                                an I2C with any two Wires and a Clock
@@ -93,6 +93,11 @@ void say = fn<S: Serial>(S* out, bool v) { if v { say(out, "true"); } else { say
 }
 @for t in (c_strz, string, bool, uint8, uint16, uint32, uint, int8, int16, int32, int) {
     void say_line = fn<S: Serial>(S* out, $t v) { say(out, v); out.*.put(13 as uint8); out.*.put(10 as uint8); }
+}
+-- An IPv4 with its first number in the lowest byte, as `wifi.address` gives it: 192.168.0.10
+void say_address = fn<S: Serial>(S* out, uint32 v) {
+    @for bits in (0, 8, 16) { say_number(out, v >> $bits & 255); out.*.put(46 as uint8); }
+    say_number(out, v >> 24);
 }
 -- Up to the end of the line (that isn't stored) or `room` bytes: how many
 int hear_line = fn<S: Serial>(S* from, byte* to, int room) {

@@ -39,7 +39,7 @@
 constexpr(runa: os == Windows) {
     ..@import("memory");                                    -- VirtualAlloc and VirtualFree
 }
-constexpr(runa: os == NO_OS or arch == xtensa_lx7) { ..@import("memory"); }
+constexpr(runa: os == NO_OS or arch == xtensa_lx6 or arch == xtensa_lx7) { ..@import("memory"); }
 
 -- `size` new bytes, all 0 and aligned to 16; 0 if the system has none. `alloc` of `memory` puts the size
 -- before what it gives, so it isn't aligned, and it can't fail.
@@ -59,7 +59,7 @@ byte* nashj_map = fn(ulong size) {
     }
 
     -- a microcontroller: its heap, with what it gave kept right before
-    constexpr(runa: os == NO_OS or arch == xtensa_lx7) {
+    constexpr(runa: os == NO_OS or arch == xtensa_lx6 or arch == xtensa_lx7) {
         let own := alloc(size + 16);
         if own as uint == 0 : return own;
         let out := own + .(16 - .(own as uint & 15) as int);
@@ -77,7 +77,7 @@ bool nashj_unmap = fn(byte* at, ulong size) {
         constexpr(runa: arch == x86_64 or larch == x86_64) { return .(syscall! 0xB(at, size)) == 0; }
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { return .(syscall! 0xD7(at, size)) == 0; }
     }
-    constexpr(runa: os == NO_OS or arch == xtensa_lx7) {
+    constexpr(runa: os == NO_OS or arch == xtensa_lx6 or arch == xtensa_lx7) {
         let before := .(at - 4) as uint32*;
         dump(before.* as uint as byte*);
         return true;
@@ -100,7 +100,7 @@ void nashj_error = fn(c_strz text) {
         constexpr(runa: arch == x86_64 or larch == x86_64) { let _r := syscall! 0xE7(255); }
         constexpr(runa: arch ~= x86_64 and larch ~= x86_64) { let _r := syscall! 0x5E(255); }
     }
-    constexpr(runa: os == NO_OS or arch == xtensa_lx7) { while true {} }
+    constexpr(runa: os == NO_OS or arch == xtensa_lx6 or arch == xtensa_lx7) { while true {} }
 }
 
 -- -------------------------------------------------------------------------------------- the types

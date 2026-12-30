@@ -1,35 +1,33 @@
--- The chip of `hal` for the ESP32 (inside of ESP-IDF): see hal.crl.
--- Pins: 0..39; 34..39 only read, 6..11 are of the flash. PWM: any output, 5 kHz, up to 8 pins.
--- Analog: 32..39.
+-- The chips of `hal` of Espressif (inside of ESP-IDF): ESP32, ESP32-S3 and ESP32-C3. See hal.crl.
+-- PWM: any output, 5 kHz, up to 8 pins at the same time (6 in the C3): each one takes a channel that is free.
+--
+-- The pins, the serial, the PWM and the SPI are the registers. The ADC, the I2C, the SPI with DMA and the Wi-Fi are
+-- the drivers of the IDF, through the `carla_*.c` that Morgana puts in the project (its src/idf.hpp).
 
-constexpr(runa: arch == xtensa_lx7) {
+-- ---------------------------------------------------------------------- the registers, with the names of the manual
+
+constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
     ..@import("freertos");
-    extern int gpio_reset_pin = fn(int pin);
-    extern int gpio_set_direction = fn(int pin, int mode);
-    extern int gpio_set_pull_mode = fn(int pin, int mode);
-    extern void esp_rom_gpio_connect_out_signal = fn(int pin, int signal, int invert, int invert_enable);
-    extern void esp_rom_gpio_connect_in_signal = fn(int pin, int signal, int invert);
-    extern int64 esp_timer_get_time = fn();
-    extern void esp_rom_delay_us = fn(int us);
-    extern int ledc_timer_config = fn(int* config);
-    extern int ledc_channel_config = fn(int* config);
-    extern int ledc_set_duty = fn(int mode, int channel, int duty);
-    extern int ledc_update_duty = fn(int mode, int channel);
-    extern int adc1_config_width = fn(int width);
-    extern int adc1_config_channel_atten = fn(int channel, int atten);
-    extern int adc1_get_raw = fn(int channel);
-
-    our const LED        := 2;
-    our const ANALOG_MAX := 4095;
-    our const SDA        := 21;
-    our const SCL        := 22;
-
-    -- The registers, with the names of the manual. The pins from 32 on have their own, after the ones of the first.
+    -- The pins from 32 on have their own, after the ones of the first
     using EspPins = reg { 0x0: OUT uint32, 0x4: wo SET uint32, 0x8: wo CLEAR uint32 };       -- a 1 puts the pin up, or down
+}
+constexpr(runa: chip == "esp32") {
     using EspUart = reg {
         0x00: FIFO uint32,
-        0x14: CLKDIV reg[32] { 0..=19: DIV uint32, 20..=23: FRAG uint8 },
         0x1C: ro STATUS reg[32] { 0..=7: RX_COUNT, 16..=23: TX_COUNT, 24..=27: TX_STATE },
+    };
+    using EspPwmTimer = reg {
+        0x0: CONF reg[32] { 0..=4: BITS uint8, 5..=22: DIV uint32, 23: PAUSE, 24: RESET, 25: APB },         -- DIV has 8 bits of fraction
+    };
+    using EspPwmChannel = reg {
+        0x0: CONF0 reg[32] { 0..=1: TIMER uint8, 2: OUT_ON, 3: IDLE, 4: UPDATE },
+        0x4: START_AT uint32,
+        0x8: DUTY reg[32] { 4..=24: WHOLE uint32 },
+        0xC: CONF1 reg[32] { 0..=9: SCALE uint16, 10..=19: CYCLE uint16, 20..=29: NUM uint16, 30: INC, 31: GO },
+    };
+    using EspPwm = reg {
+        0x000: CHANNEL .[EspPwmChannel; 8] step 0x14,           -- the ones of high speed
+        0x140: TIMER .[EspPwmTimer; 4] step 0x8,
     };
     using EspSpi = reg {
         0x00: CMD reg[32] { 18: USR },
@@ -42,31 +40,253 @@ constexpr(runa: arch == xtensa_lx7) {
         0x38: SLAVE uint32,
         0x80: DATA .[uint32; 16],
     };
-    using EspParts = reg[32] { 16: SPI3 };
+}
+constexpr(runa: chip == "esp32s3" or chip == "esp32c3") {
+    using EspUart = reg {
+        0x00: FIFO uint32,
+        0x1C: ro STATUS reg[32] { 0..=7: RX_COUNT, 16..=23: TX_COUNT },
+        0x6C: ro STATE reg[32] { 4..=7: TX_STATE },
+    };
+    using EspPwmTimer = reg {
+        0x0: CONF reg[32] { 0..=3: BITS uint8, 4..=21: DIV uint32, 22: PAUSE, 23: RESET, 25: UPDATE },
+    };
+    using EspPwmChannel = reg {
+        0x0: CONF0 reg[32] { 0..=1: TIMER uint8, 2: OUT_ON, 3: IDLE, 4: UPDATE },
+        0x4: START_AT uint32,
+        0x8: DUTY reg[32] { 4..=18: WHOLE uint32 },
+        0xC: CONF1 reg[32] { 0..=9: SCALE uint16, 10..=19: CYCLE uint16, 20..=29: NUM uint16, 30: INC, 31: GO },
+    };
+    using EspPwm = reg {
+        0x00: CHANNEL .[EspPwmChannel; 8] step 0x14,
+        0xA0: TIMER .[EspPwmTimer; 4] step 0x8,
+        0xD0: CONF reg[32] { 0..=1: SOURCE { none, apb, rc, crystal }, 31: CLOCK_ON },
+    };
+    using EspSpi = reg {
+        0x00: CMD reg[32] { 23: UPDATE, 24: USR },
+        0x08: CTRL uint32,
+        0x0C: CLOCK reg[32] { 0..=5: LOW uint8, 6..=11: HIGH uint8, 12..=17: COUNT uint8, 18..=21: PRE uint8 },
+        0x10: USER reg[32] { 0: DOUTDIN, 27: MOSI, 28: MISO },
+        0x14: USER1 uint32,
+        0x1C: BITS uint32,
+        0x30: DMA reg[32] { 29: RX_RESET, 30: TX_RESET },
+        0x98: DATA .[uint32; 16],
+        0xE0: SLAVE uint32,
+        0xE8: GATE reg[32] { 0: CLOCK_ON, 1: MASTER_ON, 2: PLL },
+    };
+}
+
+-- --------------------------------------------------------------------------------------- each chip
+
+constexpr(runa: chip == "esp32") {
+    -- ESP32: 34..39 only read, 6..11 are of the flash. ADC in 32..39, and in 0, 2, 4, 12..15, 25..27 without Wi-Fi
+    our const LED  := 2;
+    our const SDA  := 21;
+    our const SCL  := 22;
+    const ESP_SCK_PIN  := 18;
+    const ESP_MOSI_PIN := 23;
+    const ESP_MISO_PIN := 19;
+
+    const ESP_PINS     := 40;
+    const ESP_PWM      := 8;            -- how many channels
+    const ESP_PWM_OUT  := 71;           -- the signal of the first one, in the matrix of the pins
+    const ESP_SPI_SCK  := 63;
+    const ESP_SPI_MOSI := 65;
+    const ESP_SPI_MISO := 64;
+    using EspOutput = reg[32] { 0..=8: SIGNAL uint16 };
+    using EspOutputs = reg { 0x0: PIN .[EspOutput; 40] };
+    using EspParts  = reg[32] { 16: SPI, 11: LEDC };
     const PINS_0    := reg[mem, 0x3FF44004, EspPins];
-    const PINS_32   := reg[mem, 0x3FF44010, EspPins];
     const IN_0      := reg[mem, 0x3FF4403C, 32, ro];
+    const PINS_32   := reg[mem, 0x3FF44010, EspPins];
     const IN_32     := reg[mem, 0x3FF44040, 32, ro];
+    const OUTPUTS   := reg[mem, 0x3FF44530, EspOutputs];
     const UART0     := reg[mem, 0x3FF40000, EspUart];
-    const SPI3      := reg[mem, 0x3FF65000, EspSpi];
+    const SPI       := reg[mem, 0x3FF65000, EspSpi];
+    const PWM       := reg[mem, 0x3FF59000, EspPwm];
     const CLOCK_ON  := reg[mem, 0x3FF000C0, EspParts];
     const RESET     := reg[mem, 0x3FF000C4, EspParts];
+}
+constexpr(runa: chip == "esp32s3") {
+    -- ESP32-S3: 26..32 are of the flash, 19 and 20 of the USB. ADC in 1..10, and in 11..20 without Wi-Fi.
+    -- Its DevKit only has a LED of colors, in 48: LED is a pin for yours
+    our const LED  := 2;
+    our const SDA  := 8;
+    our const SCL  := 9;
+    const ESP_SCK_PIN  := 12;
+    const ESP_MOSI_PIN := 11;
+    const ESP_MISO_PIN := 13;
+
+    const ESP_PINS     := 49;
+    const ESP_PWM      := 8;            -- how many channels
+    const ESP_PWM_OUT  := 73;           -- the signal of the first one, in the matrix of the pins
+    const ESP_SPI_SCK  := 101;
+    const ESP_SPI_MOSI := 103;
+    const ESP_SPI_MISO := 102;
+    using EspOutput = reg[32] { 0..=8: SIGNAL uint16 };
+    using EspOutputs = reg { 0x0: PIN .[EspOutput; 49] };
+    using EspParts  = reg[32] { 6: SPI, 11: LEDC };
+    const PINS_0    := reg[mem, 0x60004004, EspPins];
+    const IN_0      := reg[mem, 0x6000403C, 32, ro];
+    const PINS_32   := reg[mem, 0x60004010, EspPins];
+    const IN_32     := reg[mem, 0x60004040, 32, ro];
+    const OUTPUTS   := reg[mem, 0x60004554, EspOutputs];
+    const UART0     := reg[mem, 0x60000000, EspUart];
+    const SPI       := reg[mem, 0x60024000, EspSpi];
+    const PWM       := reg[mem, 0x60019000, EspPwm];
+    const CLOCK_ON  := reg[mem, 0x600C0018, EspParts];
+    const RESET     := reg[mem, 0x600C0020, EspParts];
+}
+constexpr(runa: chip == "esp32c3") {
+    -- ESP32-C3: 11..17 are of the flash, 18 and 19 of the USB. ADC in 0..4
+    our const LED  := 8;
+    our const SDA  := 0;
+    our const SCL  := 1;
+    const ESP_SCK_PIN  := 4;
+    const ESP_MOSI_PIN := 6;
+    const ESP_MISO_PIN := 5;
+
+    const ESP_PINS     := 22;
+    const ESP_PWM      := 6;            -- how many channels
+    const ESP_PWM_OUT  := 45;           -- the signal of the first one, in the matrix of the pins
+    const ESP_SPI_SCK  := 63;
+    const ESP_SPI_MOSI := 65;
+    const ESP_SPI_MISO := 64;
+    using EspOutput = reg[32] { 0..=7: SIGNAL uint16 };
+    using EspOutputs = reg { 0x0: PIN .[EspOutput; 22] };
+    using EspParts  = reg[32] { 6: SPI, 11: LEDC };
+    const PINS_0    := reg[mem, 0x60004004, EspPins];
+    const IN_0      := reg[mem, 0x6000403C, 32, ro];
+    const OUTPUTS   := reg[mem, 0x60004554, EspOutputs];
+    const UART0     := reg[mem, 0x60000000, EspUart];
+    const SPI       := reg[mem, 0x60024000, EspSpi];
+    const PWM       := reg[mem, 0x60019000, EspPwm];
+    const CLOCK_ON  := reg[mem, 0x600C0010, EspParts];
+    const RESET     := reg[mem, 0x600C0018, EspParts];
+}
+
+-- ------------------------------------------------------------------------------------- what they do
+
+-- What isn't the same in the ESP32 and in the ones that came after it
+constexpr(runa: chip == "esp32") {
+    extend EspUart {
+        void flush = fn(self) { while true { let now := self.STATUS.*; if now.TX_COUNT == 0 && now.TX_STATE == 0 : break; } }
+    }
+    extend EspSpi {
+        void size  = fn(self, int bytes) { self.MOSI_BITS = .(bytes * 8 - 1) as uint32; self.MISO_BITS = .(bytes * 8 - 1) as uint32; }
+        void ready = fn(self) {}
+        void reset = fn(self) { self.CTRL = 0; self.PIN = 0; self.SLAVE = 0; }
+        void clock = fn(self, int pre, int n) { self.CLOCK = { PRE: pre as uint16, COUNT: .(n - 1) as uint8, HIGH: .(n / 2 - 1) as uint8, LOW: .(n - 1) as uint8 }; }
+    }
+    extend EspPwm {
+        void timer = fn(self) {
+            self.TIMER[0].CONF = { BITS: 8, DIV: 16000, APB: true, RESET: true };
+            self.TIMER[0].CONF = { BITS: 8, DIV: 16000, APB: true };
+        }
+    }
+    const ESP_SPI_PRE := 8191;
+}
+constexpr(runa: chip == "esp32s3" or chip == "esp32c3") {
+    extend EspUart { void flush = fn(self) { while self.STATUS.TX_COUNT != 0 || self.STATE.TX_STATE != 0 {} } }
+    extend EspSpi {
+        void size  = fn(self, int bytes) { self.BITS = .(bytes * 8 - 1) as uint32; }
+        -- What was written only goes to the side of the wire with UPDATE
+        void ready = fn(self) {
+            self.DMA = { TX_RESET: true, RX_RESET: true };
+            self.DMA = {};
+            self.CMD = { UPDATE: true };
+            while self.CMD.UPDATE {}
+        }
+        void reset = fn(self) {
+            self.GATE = { CLOCK_ON: true, MASTER_ON: true, PLL: true };
+            self.SLAVE = 0; self.USER1 = 0; self.CTRL = 0;
+        }
+        void clock = fn(self, int pre, int n) { self.CLOCK = { PRE: pre as uint8, COUNT: .(n - 1) as uint8, HIGH: .(n / 2 - 1) as uint8, LOW: .(n - 1) as uint8 }; }
+    }
+    extend EspPwm {
+        void timer = fn(self) {
+            self.CONF = { SOURCE: .apb, CLOCK_ON: true };
+            self.TIMER[0].CONF = { BITS: 8, DIV: 16000, RESET: true };
+            self.TIMER[0].CONF = { BITS: 8, DIV: 16000, UPDATE: true };
+        }
+    }
+    const ESP_SPI_PRE := 15;                                    -- not less than 78 kHz
+}
+
+constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
+    extern int gpio_reset_pin = fn(int pin);
+    extern int gpio_set_direction = fn(int pin, int mode);
+    extern int gpio_set_pull_mode = fn(int pin, int mode);
+    extern void esp_rom_gpio_connect_out_signal = fn(int pin, int signal, int invert, int invert_enable);
+    extern void esp_rom_gpio_connect_in_signal = fn(int pin, int signal, int invert);
+    extern int64 esp_timer_get_time = fn();
+    extern void esp_rom_delay_us = fn(int us);
+    extern void esp_system_abort = fn(c_strz why);
+    extern int uart_set_baudrate = fn(int port, uint32 baud);
+
+    our const ANALOG_MAX := 4095;
+
+    extend EspPins {
+        void high = fn(self, uint32 mask) { self.SET = mask; }
+        void low  = fn(self, uint32 mask) { self.CLEAR = mask; }
+        -- What the pin was told to be, not what it reads
+        void toggle = fn(self, uint32 mask) { if .(self.OUT & mask) == 0 { self.SET = mask; } else { self.CLEAR = mask; } }
+    }
+
+    extend EspUart {
+        void put   = fn(self, uint8 v) { while self.STATUS.TX_COUNT > 120 {} self.FIFO = v as uint32; }
+        uint8 get  = fn(self) { while self.STATUS.RX_COUNT == 0 {} self.FIFO as uint8 }
+        bool ready = fn(self) { self.STATUS.RX_COUNT != 0 }
+    }
+
+    extend EspPwm {
+        -- 80 MHz / 62.5 / 256: 5 kHz in 8 bits
+        void start = fn(self) {
+            if CLOCK_ON.LEDC && self.TIMER[0].CONF.BITS == 8 : return;          -- another pin did it
+            CLOCK_ON.LEDC = true;
+            RESET.LEDC = true;
+            RESET.LEDC = false;
+            self.timer();
+        }
+        -- 0 is always off, and 256 always on. It changes at the end of a turn.
+        void duty = fn(self, int channel, int steps) {
+            self.CHANNEL[channel].START_AT = 0;
+            self.CHANNEL[channel].DUTY = { WHOLE: steps as uint32 };
+            self.CHANNEL[channel].CONF0 = { TIMER: 0, OUT_ON: true, UPDATE: true };
+            self.CHANNEL[channel].CONF1 = { INC: true, NUM: 1, CYCLE: 1, GO: true };
+        }
+    }
+
+    -- The matrix of the pins says which channel goes out of each one: nothing else has to remember it
+    extend EspOutputs {
+        int channel = fn(self, int pin) {                       -- -1: this pin has none
+            let signal := self.PIN[pin].SIGNAL as int - ESP_PWM_OUT;
+            if signal >= 0 && signal < ESP_PWM : return signal;
+            return -1;
+        }
+        int free_channel = fn(self) {                           -- -1: all of them are in some pin
+            let used := 0;
+            let pin := 0;
+            while pin < ESP_PINS { let c := self.channel(pin); if c >= 0 { used = used | 1 << c; } pin++; }
+            let c := 0;
+            while c < ESP_PWM { if .(used & 1 << c) == 0 : return c; c++; }
+            return -1;
+        }
+    }
 
     -- For the objects: where the pin is and its bit, found only once
-    int pin_where = fn(int pin) { if pin < 32 { return PINS_0 as int; } return PINS_32 as int; }
-    int pin_bit   = fn(int pin) { 1 << .(pin & 31) }
-    void fast_high = fn(int where, int bit) { let port := where as EspPins*; port.SET = bit as uint32; }
-    void fast_low  = fn(int where, int bit) { let port := where as EspPins*; port.CLEAR = bit as uint32; }
-    bool fast_read = fn(int where, int bit) {
-        if where == PINS_0 as int : return .(IN_0 as int & bit) != 0;
-        return .(IN_32 as int & bit) != 0;
+    constexpr(runa: chip == "esp32c3") {
+        int pin_where = fn(int pin) { PINS_0 as int }
+        bool fast_read = fn(int where, int bit) { .(IN_0 as int & bit) != 0 }
     }
-    -- What the pin was told to be, not what it reads
-    void fast_toggle = fn(int where, int bit) {
-        let port := where as EspPins*;
-        if .(port.OUT & bit as uint32) == 0 { port.SET = bit as uint32; } else { port.CLEAR = bit as uint32; }
+    constexpr(runa: chip == "esp32" or chip == "esp32s3") {
+        int pin_where = fn(int pin) { if pin < 32 { return PINS_0 as int; } return PINS_32 as int; }
+        bool fast_read = fn(int where, int bit) {
+            if where == PINS_0 as int : return .(IN_0 as int & bit) != 0;
+            return .(IN_32 as int & bit) != 0;
+        }
     }
-
+    int pin_bit = fn(int pin) { 1 << .(pin & 31) }
+    @for f in (high, low, toggle) { void fast_$f = fn(int where, int bit) { let port := where as EspPins*; port.$f(bit as uint32); } }
     @for f in (high, low, toggle) { void pin_$f = fn(int pin) { fast_$f(pin_where(pin), pin_bit(pin)); } }
     bool pin_read  = fn(int pin) { fast_read(pin_where(pin), pin_bit(pin)) }
     void pin_write = fn(int pin, bool on) { if on { pin_high(pin); } else { pin_low(pin); } }
@@ -98,107 +318,141 @@ constexpr(runa: arch == xtensa_lx7) {
         if left > 0 { esp_rom_delay_us(left as int); }
     }
 
-    -- Serial: the UART 0, the one of the USB
-    void hal_uart_flush = fn() { while true { let now := UART0.STATUS.*; if now.TX_COUNT == 0 && now.TX_STATE == 0 : break; } }
-    void hal_uart_start = fn(uint32 baud) {
-        hal_uart_flush();
-        let div := .(1280000000 as uint32) / baud;              -- 80 MHz, in 16ths
-        UART0.CLKDIV = { DIV: div >> 4, FRAG: .(div & 15) as uint8 };
-    }
-    void hal_uart_put   = fn(uint8 v) { while UART0.STATUS.TX_COUNT > 120 {} UART0.FIFO = v as uint32; }
-    bool hal_uart_ready = fn() { UART0.STATUS.RX_COUNT != 0 }
-    uint8 hal_uart_get  = fn() { while UART0.STATUS.RX_COUNT == 0 {} UART0.FIFO as uint8 }
+    -- Serial: the UART 0. In the S3 and in the C3 it's the port `UART` of the board, not the USB of the chip.
+    void hal_uart_flush = fn() { UART0.flush(); }
+    void hal_uart_start = fn(uint32 baud) { UART0.flush(); _ = uart_set_baudrate(0, baud); }
+    void hal_uart_put   = fn(uint8 v) { UART0.put(v); }
+    bool hal_uart_ready = fn() { UART0.ready() }
+    uint8 hal_uart_get  = fn() { UART0.get() }
 
-    -- Analog, up to about 3.1 V: 0..4095
-    int esp_channel = fn(int pin) {
-        if pin >= 36 : return pin - 36;
-        if pin >= 34 : return pin - 28;
-        return pin - 28;
-    }
-    void hal_adc_start = fn(int pin) { _ = adc1_config_width(3); _ = adc1_config_channel_atten(esp_channel(pin), 3); }
-    int hal_adc_read = fn(int pin) { adc1_get_raw(esp_channel(pin)) }
+    -- Analog, up to about 3.1 V: 0..4095, or -1 if the pin has no ADC, or if the Wi-Fi is using the one that it has
+    extern int carla_esp_adc_start = fn(int pin);
+    extern int carla_esp_adc_read = fn(int pin);
+    void hal_adc_start = fn(int pin) { _ = carla_esp_adc_start(pin); }
+    int hal_adc_read = fn(int pin) { carla_esp_adc_read(pin) }
 
-    -- PWM, 0..255. The channel of a pin is its number, from 0 to 7 (two pins with the same rest by 8 share it).
+    -- PWM, 0..255. With all the channels in use there is nothing to give to one more pin: the program says so and ends.
     void hal_pwm_start = fn(int pin) {
+        if OUTPUTS.channel(pin) >= 0 : return;                  -- it already has one
+        PWM.start();
         pin_output(pin);                                        -- so it can still be read
-        let timer := .[int; 6] { 0, 8, 0, 5000, 0, 0 };         -- high speed, 8 bits, the timer 0
-        _ = ledc_timer_config(&timer as int*);
-        let channel := .[int; 9] { pin, 0, pin & 7, 0, 0, 0, 0, 0, 0 };
-        _ = ledc_channel_config(&channel as int*);
+        let channel := OUTPUTS.free_channel();
+        if channel < 0 { esp_system_abort("every channel of PWM is in use by other pins"); }
+        PWM.duty(channel, 0);
+        esp_rom_gpio_connect_out_signal(pin, ESP_PWM_OUT + channel, 0, 0);
     }
     void hal_pwm_write = fn(int pin, uint8 duty) {
-        let v := duty as int;
-        if v == 255 { v = 256; }
-        _ = ledc_set_duty(0, pin & 7, v);
-        _ = ledc_update_duty(0, pin & 7);
+        let channel := OUTPUTS.channel(pin);
+        if channel < 0 : return;                                -- without `start_pwm`
+        let steps := duty as int;
+        if steps == 255 { steps = 256; }
+        PWM.duty(channel, steps);
     }
 
-    -- No I2C of the chip is used: the one made with the pins is as fast as the bus
-    bool hal_twi_start = fn(int sda, int scl, int khz) { false }
+    -- I2C: the one of the chip, in any two pins, while there is one free (2; 1 in the C3). It's a negative number, with
+    -- the speed in it; 1 is "make it with the pins".
+    extern int carla_esp_i2c_start = fn(int sda, int scl);
+    extern int carla_esp_i2c_move = fn(int bus, int hz, int address, byte* out, int out_count, byte* in, int in_count);
+    int hal_twi_start = fn(int sda, int scl, int khz) {
+        let bus := carla_esp_i2c_start(sda, scl);
+        if bus < 0 : return 1;
+        return -1 - bus - khz * 4;
+    }
+    bool hal_twi_move = fn(int how, uint8 address, byte* out, int out_count, byte* in, int in_count) {
+        let v := -1 - how;
+        return carla_esp_i2c_move(v & 3, .(v >> 2) * 1000, address as int, out, out_count, in, in_count) != 0;
+    }
+    -- Byte by byte is only of the chips that work like that
     void hal_twi_begin = fn() {}
     void hal_twi_end   = fn() {}
     bool hal_twi_out   = fn(uint8 v) { false }
     uint8 hal_twi_in   = fn(bool more) { 0 as uint8 }
 
-    -- SPI: the VSPI. 18 is SCK, 23 MOSI, 19 MISO. Mode 0, the first bit is the highest.
-    void esp_spi_size = fn(int bytes) { SPI3.MOSI_BITS = .(bytes * 8 - 1) as uint32; SPI3.MISO_BITS = .(bytes * 8 - 1) as uint32; }
-    void esp_spi_go   = fn() { SPI3.CMD = { USR: true }; while SPI3.CMD.USR {} }
-    void hal_spi_start = fn(uint32 hz) {
-        CLOCK_ON.SPI3 = true;
-        RESET.SPI3 = true;
-        RESET.SPI3 = false;
-        pin_output(18); pin_output(23); pin_input(19);
-        esp_rom_gpio_connect_out_signal(18, 63, 0, 0);
-        esp_rom_gpio_connect_out_signal(23, 65, 0, 0);
-        esp_rom_gpio_connect_in_signal(19, 64, 0);
-        let n := 80000000 / hz as int;                          -- 80 MHz / (pre + 1) / (n + 1)
-        if 80000000 / n > hz as int { n += 1; }
-        if n < 2 { n = 2; }
-        let pre := n / 65;
-        n = n / .(pre + 1);
-        SPI3.CLOCK = { PRE: pre as uint16, COUNT: .(n - 1) as uint8, HIGH: .(n / 2 - 1) as uint8, LOW: .(n - 1) as uint8 };
-        SPI3.CTRL = 0;
-        SPI3.PIN = 0;
-        SPI3.SLAVE = 0;
-        SPI3.USER = { DOUTDIN: true, MOSI: true, MISO: true };  -- sends and receives at the same time
-        esp_spi_size(1);
-    }
-    uint8 hal_spi_byte = fn(uint8 v) {
-        SPI3.DATA[0] = v as uint32;
-        esp_spi_go();
-        SPI3.DATA[0] as uint8
-    }
-    -- 64 bytes at a time: the buffer of the chip
-    void esp_spi_turn = fn(byte* data, int count, bool read) {
-        let at := data;
-        let left := count;
-        while left > 0 {
-            let n := left;
+    -- SPI, mode 0, the first bit is the highest. ESP32: 18 is SCK, 23 MOSI, 19 MISO. S3: 12, 11, 13. C3: 4, 6, 5.
+    extend EspSpi {
+        void go = fn(self) { self.CMD = { USR: true }; while self.CMD.USR {} }
+        void speed = fn(self, uint32 hz) {
+            let n := 80000000 / hz as int;                      -- 80 MHz / (pre + 1) / (n + 1)
+            if 80000000 / n > hz as int { n += 1; }
+            if n < 2 { n = 2; }
+            let pre := n / 65;
+            if pre > ESP_SPI_PRE { pre = ESP_SPI_PRE; }
+            n = n / .(pre + 1);
             if n > 64 { n = 64; }
-            let i := 0;
-            while i < n {
-                let v := at[i] as uint8 as int;
-                @for |k, bits| in (|1, 8|, |2, 16|, |3, 24|) { if i + $k < n { v = v | .(at[i + $k] as uint8 as int) << $bits; } }
-                SPI3.DATA[i / 4] = v as uint32;
-                i += 4;
-            }
-            esp_spi_size(n);
-            esp_spi_go();
-            if read {
-                i = 0;
+            self.clock(pre, n);
+        }
+        uint8 swap = fn(self, uint8 v) {
+            self.DATA[0] = v as uint32;
+            self.ready();
+            self.go();
+            self.DATA[0] as uint8
+        }
+        -- 64 bytes at a time: the buffer of the chip
+        void turn = fn(self, byte* data, int count, bool read) {
+            let at := data;
+            let left := count;
+            while left > 0 {
+                let n := left;
+                if n > 64 { n = 64; }
+                let i := 0;
                 while i < n {
-                    let v := SPI3.DATA[i / 4].* as int;
-                    @for |k, bits| in (|0, 0|, |1, 8|, |2, 16|, |3, 24|) { if i + $k < n { at[i + $k] = .(v >> $bits & 255) as byte; } }
+                    let v := at[i] as uint8 as int;
+                    @for |k, bits| in (|1, 8|, |2, 16|, |3, 24|) { if i + $k < n { v = v | .(at[i + $k] as uint8 as int) << $bits; } }
+                    self.DATA[i / 4] = v as uint32;
                     i += 4;
                 }
+                self.size(n);
+                self.ready();
+                self.go();
+                if read {
+                    i = 0;
+                    while i < n {
+                        let v := self.DATA[i / 4].* as int;
+                        @for |k, bits| in (|0, 0|, |1, 8|, |2, 16|, |3, 24|) { if i + $k < n { at[i + $k] = .(v >> $bits & 255) as byte; } }
+                        i += 4;
+                    }
+                }
+                at = at + n;
+                left -= n;
             }
-            at = at + n;
-            left -= n;
+            self.size(1);
         }
-        esp_spi_size(1);
     }
-    void hal_spi_write    = fn(byte* data, int count) { esp_spi_turn(data, count, false); }
-    void hal_spi_exchange = fn(byte* data, int count) { esp_spi_turn(data, count, true); }
+    void hal_spi_start = fn(uint32 hz) {
+        CLOCK_ON.SPI = true;
+        RESET.SPI = true;
+        RESET.SPI = false;
+        pin_output(ESP_SCK_PIN); pin_output(ESP_MOSI_PIN); pin_input(ESP_MISO_PIN);
+        esp_rom_gpio_connect_out_signal(ESP_SCK_PIN, ESP_SPI_SCK, 0, 0);
+        esp_rom_gpio_connect_out_signal(ESP_MOSI_PIN, ESP_SPI_MOSI, 0, 0);
+        esp_rom_gpio_connect_in_signal(ESP_MISO_PIN, ESP_SPI_MISO, 0);
+        SPI.reset();
+        SPI.speed(hz);
+        SPI.USER = { DOUTDIN: true, MOSI: true, MISO: true };   -- sends and receives at the same time
+        SPI.size(1);
+    }
+    uint8 hal_spi_byte    = fn(uint8 v) { SPI.swap(v) }
+    void hal_spi_write    = fn(byte* data, int count) { SPI.turn(data, count, false); }
+    void hal_spi_exchange = fn(byte* data, int count) { SPI.turn(data, count, true); }
+
+    -- The same bus, with the DMA: the task sleeps while it goes
+    extern byte* carla_esp_spi_start = fn(int sck, int mosi, int miso, int hz);
+    extern int carla_esp_spi_move = fn(byte* device, byte* out, byte* in, int count);
+    byte* hal_dma_start = fn(uint32 hz) { carla_esp_spi_start(ESP_SCK_PIN, ESP_MOSI_PIN, ESP_MISO_PIN, hz as int) }
+    bool hal_dma_move = fn(byte* device, byte* out, byte* in, int count) { carla_esp_spi_move(device, out, in, count) != 0 }
+
+    -- Wi-Fi: see `wifi` in hal.crl
+    extern int carla_esp_wifi_start = fn();
+    extern int carla_esp_wifi_state = fn();
+    extern int carla_esp_wifi_join = fn(c_strz name, c_strz password);
+    extern void carla_esp_wifi_leave = fn();
+    extern uint32 carla_esp_wifi_address = fn();
+    extern int carla_esp_wifi_signal = fn();
+    extern void carla_esp_wifi_mac = fn(byte* to);
+    extern int carla_esp_wifi_share = fn(c_strz name, c_strz password, int channel);
+    extern int carla_esp_wifi_guests = fn();
+    extern int carla_esp_wifi_scan = fn();
+    extern int carla_esp_wifi_found = fn(int k, byte* name, int* signal, int* channel, int* open);
 
     -- Pins known when compiling: one write in the register that sets, or in the one that clears
     @define ESP_PIN(NAME, N, B, PINS, IN) {
@@ -213,8 +467,21 @@ constexpr(runa: arch == xtensa_lx7) {
             bool read         = fn() { .(IN as int & 1 << B) != 0 }
         }
     }
+}
+constexpr(runa: chip == "esp32") {
     namespace pins {
         @for n in (0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27) { ESP_PIN(io$n, $n, $n, PINS_0, IN_0) }
         @for |n, b| in (|32, 0|, |33, 1|, |34, 2|, |35, 3|, |36, 4|, |39, 7|) { ESP_PIN(io$n, $n, $b, PINS_32, IN_32) }
     }
+}
+constexpr(runa: chip == "esp32s3") {
+    namespace pins {
+        @for n in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21) { ESP_PIN(io$n, $n, $n, PINS_0, IN_0) }
+        @for |n, b| in (|33, 1|, |34, 2|, |35, 3|, |36, 4|, |37, 5|, |38, 6|, |39, 7|, |40, 8|, |41, 9|, |42, 10|, |43, 11|, |44, 12|, |45, 13|, |46, 14|, |47, 15|, |48, 16|) {
+            ESP_PIN(io$n, $n, $b, PINS_32, IN_32)
+        }
+    }
+}
+constexpr(runa: chip == "esp32c3") {
+    namespace pins { @for n in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20, 21) { ESP_PIN(io$n, $n, $n, PINS_0, IN_0) } }
 }

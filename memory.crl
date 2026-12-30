@@ -5,9 +5,9 @@ extern int VirtualFree = fn(byte* addr, ulong size, ulong kind);
 extern byte* __carla_board_alloc = fn(ulong size);
 extern void __carla_board_free = fn(byte* ptr);
 
--- ESP32 (xtensa_lx7, an ESP-IDF app): the heap of the IDF; calloc, as alloc's memory comes zeroed
+-- ESP32 (xtensa_lx6 and xtensa_lx7, an ESP-IDF app): the heap of the IDF; calloc, as alloc's memory comes zeroed
 -- (mmap's does, and floats.crl counts on it)
-constexpr(runa: arch == xtensa_lx7) {
+constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
     extern byte* calloc = fn(uint n, uint size);
     extern void free = fn(byte* ptr);
 }
@@ -51,7 +51,7 @@ byte* alloc = fn(ulong size) {
     constexpr(runa: arch == llvm and os == NO_OS)
     {   return __carla_board_alloc(size); }
 
-    constexpr(runa: arch == xtensa_lx7)
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
     {   return calloc(1 as uint, size as uint); }
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin) {
@@ -120,7 +120,7 @@ void dump = fn(byte *ptr) {
     constexpr(runa: arch == llvm and os == NO_OS)
     {   __carla_board_free(ptr); }
 
-    constexpr(runa: arch == xtensa_lx7)
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
     {   free(ptr); }
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin) {

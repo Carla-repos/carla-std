@@ -1,5 +1,5 @@
 -- exit_group (0xE7 in x86_64, 0x5E in arm64): when `main` returns, the other threads end too
-constexpr(runa: arch == xtensa_lx7)
+constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
 { void app_main = fn() { _ = main(); } }
 
 constexpr(runa: arch == avr)

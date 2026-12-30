@@ -74,7 +74,7 @@ constexpr(runa: arch == avr) {
 
     -- Pins known when compiling: one instruction (`sbi`, `cbi`), 2 cycles, that nothing interrupts
     namespace pins {
-        @for |name, port, bit| in (
+        @for | name, port, bit | in (
             |d0, PORTD, b0|, |d1, PORTD, b1|, |d2, PORTD, b2|, |d3, PORTD, b3|, |d4, PORTD, b4|, |d5, PORTD, b5|, |d6, PORTD, b6|, |d7, PORTD, b7|,
             |d8, PORTB, b0|, |d9, PORTB, b1|, |d10, PORTB, b2|, |d11, PORTB, b3|, |d12, PORTB, b4|, |d13, PORTB, b5|,
             |a0, PORTC, b0|, |a1, PORTC, b1|, |a2, PORTC, b2|, |a3, PORTC, b3|, |a4, PORTC, b4|, |a5, PORTC, b5|) {
@@ -194,8 +194,8 @@ constexpr(runa: arch == avr) {
         -- 0 and 255 are the pin itself, without the peak of the timer
         let on := duty != 0 && duty != 255;
         if !on { pin_write(pin, duty != 0); }
-        @for |p, timer, output, compare, size| in (|3, TC2, COMB, OCRB, uint8|, |5, TC0, COMB, OCRB, uint8|, |6, TC0, COMA, OCRA, uint8|,
-                                                   |9, TC1, COMA, OCRA, uint16|, |10, TC1, COMB, OCRB, uint16|, |11, TC2, COMA, OCRA, uint8|) {
+        @for | p, timer, output, compare, size | in (|3, TC2, COMB, OCRB, uint8|, |5, TC0, COMB, OCRB, uint8|, |6, TC0, COMA, OCRA, uint8|,
+                                                     |9, TC1, COMA, OCRA, uint16|, |10, TC1, COMB, OCRB, uint16|, |11, TC2, COMA, OCRA, uint8|) {
             if pin == $p {
                 if on { $timer.$compare = duty as $size; $timer.TCCRA.$output = .pwm; }
                 else { $timer.TCCRA.$output = .off; }
@@ -204,14 +204,14 @@ constexpr(runa: arch == avr) {
     }
 
     -- I2C: the one of the chip, in A4 and A5. Something wrong in the wires doesn't stop the program.
-    bool hal_twi_start = fn(int sda, int scl, int khz) {
-        if sda != 18 || scl != 19 : return false;
+    int hal_twi_start = fn(int sda, int scl, int khz) {
+        if sda != 18 || scl != 19 : return 1;
         wire_start(sda);
         wire_start(scl);
         TWI.TWSR = {};
         TWI.TWBR = .(8000 / khz - 8) as uint8;
         TWI.TWCR = { TWEN: true };
-        return true;
+        return 0;
     }
     -- Every order starts by cleaning TWINT, that comes back when it's done
     void uno_twi = fn(UnoTwcr order) {
@@ -225,13 +225,13 @@ constexpr(runa: arch == avr) {
         let tries := 0;
         while TWI.TWCR.TWSTO && tries < 5000 { tries++; }
     }
-    bool hal_twi_out   = fn(uint8 v) {
+    bool hal_twi_out = fn(uint8 v) {
         TWI.TWDR = v;
         uno_twi(UnoTwcr { TWINT: true, TWEN: true });
         let state := TWI.TWSR.TWS;
         return state == .address_answered || state == .byte_answered || state == .read_answered;
     }
-    uint8 hal_twi_in   = fn(bool more) {
+    uint8 hal_twi_in = fn(bool more) {
         uno_twi(UnoTwcr { TWINT: true, TWEA: more, TWEN: true });
         TWI.TWDR
     }

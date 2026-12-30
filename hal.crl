@@ -1,5 +1,5 @@
--- One way to use the pins and buses of the Arduino Uno, the ESP32 and the STM32F103 ("blue pill"):
--- the same program compiles for the three.
+-- One way to use the pins and buses of the Arduino Uno, the ESP32 (and ESP32-S3 and ESP32-C3) and the STM32F103
+-- ("blue pill"): the same program compiles for all of them.
 --
 --     hal_start();                             -- first of all: the clock and the time
 --     let led := gpio.init(LED);
@@ -10,12 +10,16 @@
 --             start_pwm  pwm(0..255)  start_analog  analog (0..ANALOG_MAX)
 --   uart      init(baud)  print  println  put  write  flush  ready  get  read_line
 --   spi       init(select, hz)  begin  end  swap  write  exchange
+--   spi_dma   init(select, hz)  ok  and the same as spi   -- the task sleeps while it goes (only ESP32)
 --   i2c       init(sda, scl, khz)  found  write  read  set  get        (the address has 7 bits)
+--   wifi      init  join  leave  state  connected  address  signal  scan  network  share  guests
 --   ticker    init(ms)  due                  -- something each so many ms, without stopping
 --   button    init(pin)  pressed             -- to the ground, without the bounces
 --   time      millis  micros  delay_ms  delay_us
 --
 --   chip_clock  init()  micros  delay_us     -- the time as an object, for the drivers of `embedded`
+--
+-- What a chip doesn't have is an error when compiling, in the line that uses it: `wifi` in the Uno, for example.
 --
 -- This is one HAL, not the only one: what it gives fits in the concepts of `embedded` (Pin, Serial, SpiBus,
 -- I2cBus, Clock...), and a driver written for those takes these types, others, or a mix.
@@ -29,6 +33,10 @@ our ..@import("hal_esp32");
 our ..@import("hal_stm32");
 
 our ..@import("embedded");
+
+constexpr(runa: chip ~= "atmega328p" and chip ~= "stm32f103" and chip ~= "esp32" and chip ~= "esp32s3" and chip ~= "esp32c3") {
+    @error("`hal` is for a board: `-t avr_atmega328p`, `-t xtensa_lx6` (ESP32), `-t xtensa_lx7 -M esp32s3`, `-t llvm --larch:esp32c3` or `-t llvm --larch:stm32f103`");
+}
 
 -- ------------------------------------------------------------------------------------------- pins
 
@@ -141,13 +149,36 @@ extend spi {
     void exchange = fn(self, byte* data, int count) { hal_spi_exchange(data, count); }
 }
 
--- -------------------------------------------------------------------------------------------- I2C
--- Made with the pins, so any two do. In the Uno, SDA and SCL use the I2C of the chip.
+-- With the DMA of the chip: the same methods, in the same pins (use one or the other), and the rest of the program
+-- runs in the meantime. It's worth it for a screen or a memory card; for a few bytes, `spi` is faster.
+using spi_dma = |int, byte*|;                   -- the pin that selects the other side, and its device in the IDF
+constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
+    extend spi_dma {
+        spi_dma init = fn(int select, uint32 hz) { pin_output(select); pin_high(select); return select, hal_dma_start(hz); }
+        bool ok    = fn(self) { self->1.* != nullptr as byte* }
+        void begin = fn(self) { pin_low(self->0.*); }
+        void end   = fn(self) { pin_high(self->0.*); }
+        uint8 swap = fn(self, uint8 v) { let b := .[byte; 1] { v as byte }; self.*.exchange(&b as byte*, 1); return b[0] as uint8; }
+        void write = fn(self, byte* data, int count) { if self.*.ok() { _ = hal_dma_move(self->1.*, data, nullptr as byte*, count); } }
+        void exchange = fn(self, byte* data, int count) { if self.*.ok() { _ = hal_dma_move(self->1.*, data, data, count); } }
+    }
+}
+constexpr(runa: chip == "atmega328p" or chip == "stm32f103") {
+    extend spi_dma { spi_dma init = fn(int select, uint32 hz) @error("`hal` only has the SPI with DMA in the ESP32, ESP32-S3 and ESP32-C3. `spi` has the same methods"); }
+}
 
-using i2c = |int, int, int|;                    -- SDA, SCL, and half of the time of a bit, in us (0: of the chip)
+-- -------------------------------------------------------------------------------------------- I2C
+-- The one of the chip when it can: SDA and SCL in the Uno, and any two pins in the ESP32. If not, it's made with
+-- the pins, and `by_pins` always does it. `start`, `stop`, `byte_out` and `byte_in` are for that one, and for the Uno.
+
+using i2c = |int, int, int|;                    -- SDA, SCL, and half of the time of a bit, in us (0 or less: of the chip)
 extend i2c {
     i2c init = fn(int sda, int scl, int khz) {
-        if hal_twi_start(sda, scl, khz) : return sda, scl, 0;
+        let how := hal_twi_start(sda, scl, khz);
+        if how <= 0 : return sda, scl, how;
+        return i2c.by_pins(sda, scl, khz);
+    }
+    i2c by_pins = fn(int sda, int scl, int khz) {
         let half_bit := 500 / khz;
         if half_bit < 1 { half_bit = 1; }
         wire_start(sda);
@@ -197,8 +228,15 @@ extend i2c {
         return v;
     }
 
-    bool found = fn(self, uint8 address) { self.*.start(); let ok := self.*.byte_out(address << 1); self.*.stop(); return ok; }
+    bool found = fn(self, uint8 address) {
+        constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") { if self->2.* < 0 : return hal_twi_move(self->2.*, address, nullptr as byte*, 0, nullptr as byte*, 0); }
+        self.*.start();
+        let ok := self.*.byte_out(address << 1);
+        self.*.stop();
+        return ok;
+    }
     bool write = fn(self, uint8 address, byte* data, int count) {
+        constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") { if self->2.* < 0 : return hal_twi_move(self->2.*, address, data, count, nullptr as byte*, 0); }
         self.*.start();
         let ok := self.*.byte_out(address << 1);
         let i := 0;
@@ -207,6 +245,7 @@ extend i2c {
         return ok;
     }
     bool read = fn(self, uint8 address, byte* data, int count) {
+        constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") { if self->2.* < 0 : return hal_twi_move(self->2.*, address, nullptr as byte*, 0, data, count); }
         self.*.start();
         let ok := self.*.byte_out(address << 1 | 1);
         let i := 0;
@@ -220,6 +259,13 @@ extend i2c {
         return self.*.write(address, &both as byte*, 2);
     }
     |uint8, bool| get = fn(self, uint8 address, uint8 register) {
+        constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
+            if self->2.* < 0 {
+                let both := .[byte; 2] { register as byte, 0 as byte };
+                let ok := hal_twi_move(self->2.*, address, &both as byte*, 1, .(&both as byte*) + 1, 1);
+                return both[1] as uint8, ok;
+            }
+        }
         self.*.start();
         let ok := self.*.byte_out(address << 1) && self.*.byte_out(register);
         let v := .[byte; 1] { 0 as byte };
@@ -227,3 +273,91 @@ extend i2c {
         return v[0] as uint8, ok;
     }
 }
+
+-- ------------------------------------------------------------------------------------------ Wi-Fi
+--
+--     let net := wifi.init();
+--     if net.join("home", "the password", 15000 as uint32) { say_address(&out, net.address()); }
+--     else { out.println(net.state()::text()); }
+--
+-- After `join` it goes back by itself when the network falls: `connected` says how it is now. `share` makes a network
+-- of the board, that can live together with the other one. An empty password is an open network.
+
+using wifi_state = enum { off, idle, joining, connected, wrong_password, not_found, lost };
+extend wifi_state {
+    c_strz text = fn(self) {
+        if self.* == .idle : return "idle";
+        if self.* == .joining : return "joining";
+        if self.* == .connected : return "connected";
+        if self.* == .lost : return "lost";
+        if self.* == .wrong_password : return "wrong password";
+        if self.* == .not_found : return "network not found";
+        return "off";
+    }
+}
+
+using wifi = |bool|;                            -- if the radio started
+using wifi_network = |uint64, uint64, uint64, uint64, byte, int, int, bool|;     -- the 33 bytes of the name, the signal, the channel, and if it is open
+constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
+    extend wifi_network {
+        c_strz name   = fn(self) { self->0 as c_strz }
+        int signal    = fn(self) { self->5.* }           -- dBm
+        int channel   = fn(self) { self->6.* }
+        bool is_open  = fn(self) { self->7.* }           -- without a password
+    }
+    extend wifi {
+        wifi init = fn() { return carla_esp_wifi_start() != 0,; }
+        bool ok = fn(self) { self->0.* }
+        wifi_state state = fn(self) { carla_esp_wifi_state() as wifi_state }
+        bool connected = fn(self) { carla_esp_wifi_state() == wifi_state.connected as int }
+        -- Asks to join, and doesn't wait
+        bool start_join = fn(self, c_strz name, c_strz password) { carla_esp_wifi_join(name, password) != 0 }
+        -- True when the board has an address, before `ms`. If not, `state` says why, and it goes on trying until `leave`.
+        bool join = fn(self, c_strz name, c_strz password, uint32 ms) {
+            if carla_esp_wifi_join(name, password) == 0 : return false;
+            let from := millis();
+            while millis() - from < ms { if self.*.connected() : return true; delay_ms(30 as uint32); }
+            return self.*.connected();
+        }
+        void leave = fn(self) { carla_esp_wifi_leave(); }
+        -- The IPv4, with its first number in the lowest byte. 0 when there is none.
+        uint32 address = fn(self) { carla_esp_wifi_address() }
+        int signal = fn(self) { carla_esp_wifi_signal() }           -- dBm: -50 is good, -80 is bad, 0 is not connected
+        void mac = fn(self, byte* to) { carla_esp_wifi_mac(to); }   -- 6 bytes
+        -- How many networks there are (up to 32, the strongest first), or -1. It takes about 2 seconds.
+        int scan = fn(self) { carla_esp_wifi_scan() }
+        -- One of the last `scan`, and if it exists
+        |wifi_network, bool| network = fn(self, int k) {
+            let found := @zero(wifi_network);
+            let open := 0;
+            let at := &found;
+            let there := carla_esp_wifi_found(k, at->0 as byte*, at->5, at->6, &open) != 0;
+            at->7.* = open != 0;
+            return found, there;
+        }
+        -- A network of the board, in the channel 1 to 13. The password has 8 letters or more, or none.
+        bool share = fn(self, c_strz name, c_strz password, int channel) { carla_esp_wifi_share(name, password, channel) != 0 }
+        int guests = fn(self) { carla_esp_wifi_guests() }           -- how many are in it
+    }
+}
+-- The chips without a radio
+@define NO_WIFI(WHY) {
+    extend wifi {
+        wifi init = fn() @error(WHY);
+        bool ok = fn(self) @error(WHY);
+        wifi_state state = fn(self) @error(WHY);
+        bool connected = fn(self) @error(WHY);
+        bool start_join = fn(self, c_strz name, c_strz password) @error(WHY);
+        bool join = fn(self, c_strz name, c_strz password, uint32 ms) @error(WHY);
+        void leave = fn(self) @error(WHY);
+        uint32 address = fn(self) @error(WHY);
+        int signal = fn(self) @error(WHY);
+        void mac = fn(self, byte* to) @error(WHY);
+        int scan = fn(self) @error(WHY);
+        |wifi_network, bool| network = fn(self, int k) @error(WHY);
+        bool share = fn(self, c_strz name, c_strz password, int channel) @error(WHY);
+        int guests = fn(self) @error(WHY);
+    }
+}
+constexpr(runa: chip == "atmega328p") { NO_WIFI("the ATmega328P of the Arduino Uno has no Wi-Fi. The ESP32, ESP32-S3 and ESP32-C3 have it") }
+constexpr(runa: chip == "stm32f103") { NO_WIFI("the STM32F103 has no Wi-Fi. The ESP32, ESP32-S3 and ESP32-C3 have it") }

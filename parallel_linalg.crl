@@ -1,0 +1,125 @@
+-- What `linalg` does with matrices, in all the cores: for the big ones. The answers have the same quality, and the last digits
+-- can change, because the pieces aren't the same.
+--
+--   par_mul(a, b)            par_solve(a, b) -> |x, ok|     par_inverse(a) -> |x, ok|      par_lu(a)
+--   par_cholesky(a) -> |l, ok|   par_qr(a) -> |q, r|     par_eigen_symmetric(a) -> |values, vectors, ok|
+--
+-- They are the ones of `linalg`, with the products made by `par_product_job_d` (float64) or `_s` (float32). A product shorter
+-- than to start the threads is made by the one that asks.
+
+@outside {
+    our ..@import("linalg");
+    ..@import("threads");
+}
+
+-- Waits for the others. The last one that comes puts the counter of pieces at zero, and lets them go. `meet` has how many came,
+-- and the phase.
+void par_meet = fn(ulong* meet, ulong* next, ulong team, ulong turn) {
+    if atomic! add(meet, 1 as ulong, .acq_rel) + 1 == team {
+        atomic! store(next, 0 as ulong, .monotonic); atomic! store(meet, 0 as ulong, .monotonic);
+        atomic! store(meet + 1, turn + 1, .release);
+        return;
+    }
+    let tries := 0;
+    while atomic! load(meet + 1, .acquire) == turn { if tries < 4000 { atomic! pause(); tries++; } else { thread_yield(); } }
+}
+-- `f(job)` in this thread and in some others, each one once
+void par_together = fn(fn_ref f, ulong* job, int team) {
+    let place := .[ulong; 64] { :: }; let others := &place as thread*; let most := team; if most > 32 { most = 32; job[12] = 32 as ulong; }
+    let i := 0; while i < most - 1 { let at := others + i; at.* = thread.start(f, job); i++; }
+    fn f(job);
+    i = 0; while i < most - 1 { let at := others + i; at.*.join(); i++; }
+}
+
+@for |t, T, wide, vec, mat, lufac| in (|d, float64, 8, vec, mat, lufac|, |s, float32, 16, vecf, matf, lufacf|) {
+    -- Each piece is some lines of C, or some columns when there are more of them. `job` is the one of `la_change_$t`, and the last
+    -- word how many pieces.
+    void par_product_part_$t = fn(ulong* job, int from, int to) {
+        let m := job[1]; let n := job[2]; let pieces := job[12]; let i := from as ulong; let some := @sizeof($T) as ulong;
+        while i < to as ulong {
+            let mine := .[ulong; 12] { job[0], m, n, job[3], job[4], job[5], job[6], job[7], job[8], job[9], job[10], job[11] };
+            if m >= n {
+                let a := m * i / pieces / 6 * 6; let b := m * .(i + 1) / pieces / 6 * 6; if i + 1 == pieces { b = m; }
+                mine[1] = b - a; mine[4] = job[4] + a * job[5] * some; mine[10] = job[10] + a * job[11] * some;
+            } else {
+                let a := n * i / pieces / $wide * $wide; let b := n * .(i + 1) / pieces / $wide * $wide; if i + 1 == pieces { b = n; }
+                mine[2] = b - a; mine[7] = job[7] + a * job[9] * some; mine[10] = job[10] + a * some;
+            }
+            la_product_job_$t(&mine as ulong*);
+            i++;
+        }
+    }
+    -- All the threads together in one product, as in `la_product_big_$t`: they make the panel of B, that is of all, and then each one
+    -- takes pieces of C until there are none. `job` has 12 words of the product, the threads, the panel, and the three of `par_meet`.
+    constexpr(runa: arch == x86_64) {
+        void par_team_$t = fn(ulong* job) {
+            let team := job[12]; let pb := job[13] as $T*; let meet := job + 14; let next := job + 16;
+            let m := job[1]; let n := job[2]; let k := job[3]; let a := job[4] as $T*; let la := job[5]; let na := job[6]; let b := job[7] as $T*; let lb := job[8]; let nb := job[9]; let c := job[10] as $T*; let lc := job[11];
+            let alpha := 1.0 as $T; if job[0] != 0 { alpha = -1.0 as $T; }
+            let KC := 256 as ulong; let NC := 2048 as ulong; let TALL := 24 as ulong; let WIDE := 256 as ulong; let W := $wide as ulong;
+            let pa := la_room_$t(TALL * KC); let jc := 0 as ulong; let turn := 0 as ulong;             -- `turn`: which phase it is, the same in all
+            while jc < n {
+                let nc := la_least(n - jc, NC); let pc := 0 as ulong;
+                while pc < k {
+                    let kc := la_least(k - pc, KC); let strips := .(nc + W - 1) / W;
+                    while true {
+                        let j := atomic! add(next, 8 as ulong, .monotonic); if j >= strips : break; let end := la_least(j + 8, strips);
+                        while j < end { la_pack_b_$t(pb + j * W * kc, b + pc * lb + .(jc + j * W) * nb, lb, nb, la_least(nc - j * W, W), kc); j++; }
+                    }
+                    par_meet(meet, next, team, turn); turn++;
+                    let down := .(m + TALL - 1) / TALL; let over := .(nc + WIDE - 1) / WIDE; let packed := 0xFFFFFFFF as ulong;
+                    while true {
+                        -- all the columns of some lines, and then the next ones: the same thread finds its A made
+                        let what := atomic! add(next, 1 as ulong, .monotonic); if what >= down * over : break;
+                        let ic := what / over * TALL; let from := what % over * WIDE; let mc := la_least(m - ic, TALL); let end := la_least(from + WIDE, nc); let i := 0 as ulong;
+                        if packed != ic { while i < mc { la_pack_a_$t(pa + i * kc, a + .(ic + i) * la + pc * na, la, na, la_least(mc - i, 6 as ulong), kc); i += 6; } packed = ic; }
+                        while from < end {
+                            let w := la_least(nc - from, W); let strip := pb + from * kc; i = 0 as ulong;
+                            while i < mc {
+                                let h := la_least(mc - i, 6 as ulong); let to := c + .(ic + i) * lc + jc + from;
+                                if h == 6 && w == W { la_fma_kernel_$t(pa + i * kc, 1 as ulong, 6 as ulong, strip, W, kc, &alpha, to, lc); }
+                                else { la_border_$t(pa + i * kc, 1 as ulong, 6 as ulong, strip, W, kc, &alpha, to, lc, h, w); }
+                                i += 6;
+                            }
+                            from += W;
+                        }
+                    }
+                    par_meet(meet, next, team, turn); turn++;
+                    pc += KC;
+                }
+                jc += NC;
+            }
+            la_give(pa as byte*);
+        }
+    }
+    void par_product_job_$t = fn(ulong* job) {
+        let size := job[1] * job[2] * job[3]; let team := la_least(cores() as ulong, size / 2000000);
+        if team < 2 { la_product_job_$t(job); return; }
+        constexpr(runa: arch == x86_64) {
+            if la_fast() {
+                let kc := la_least(job[3], 256 as ulong); let nc := .(la_least(job[2], 2048 as ulong) + $wide - 1) / $wide * $wide; let panel := la_room_$t(kc * nc);
+                let all := .[ulong; 17] { job[0], job[1], job[2], job[3], job[4], job[5], job[6], job[7], job[8], job[9], job[10], job[11], team, panel as ulong, 0 as ulong, 0 as ulong, 0 as ulong };
+                par_together(::par_team_$t, &all as ulong*, team as int);
+                la_give(panel as byte*);
+                return;
+            }
+        }
+        let most := job[1]; if job[2] > most { most = job[2]; } let pieces := la_least(cores() as ulong, most / 24);
+        if pieces < 2 { la_product_job_$t(job); return; }
+        let all := .[ulong; 13] { job[0], job[1], job[2], job[3], job[4], job[5], job[6], job[7], job[8], job[9], job[10], job[11], pieces };
+        parallel(pieces as int, ::par_product_part_$t, &all);
+    }
+
+    $mat par_mul = fn($mat a, $mat b) {
+        let x := &a; let y := &b; la_need(x->2.* == y->1.*, "par_mul: the first needs as many columns as the second has lines");
+        let out := $mat.init(x->1.*, y->2.*);
+        la_change_$t(::par_product_job_$t, true, x->1.*, y->2.*, x->2.*, x->0.*, x->3.*, 1 as ulong, y->0.*, y->3.*, 1 as ulong, out.items(), y->2.*);
+        return out;
+    }
+    $lufac par_lu = fn($mat a) { a.lu_by(::par_product_job_$t) }
+    |$mat, bool| par_solve = fn($mat a, $mat b) { let f := par_lu(a); let good := f.ok(); let x := f.solve_by(::par_product_job_$t, b); f.deinit(); return x, good; }
+    |$mat, bool| par_inverse = fn($mat a) { let one := $mat.identity(a.lines()); if var x, good := par_solve(a, one); true { one.deinit(); return x, good; } return one, false; }
+    |$mat, bool| par_cholesky = fn($mat a) { a.cholesky_by(::par_product_job_$t) }
+    |$mat, $mat| par_qr = fn($mat a) { a.qr_by(::par_product_job_$t) }
+    |$vec, $mat, bool| par_eigen_symmetric = fn($mat a) { a.eigen_symmetric_by(::par_product_job_$t) }
+}

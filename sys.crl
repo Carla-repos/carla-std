@@ -7,8 +7,8 @@
     -- (llvm/boards): the UART of the chip, or the console of ESP-IDF. Every fd goes there.
     extern void __carla_board_write = fn(byte* data, uint size);
 
-    -- ESP32 (xtensa_lx7, an ESP-IDF app): the console of the IDF, one byte at a time
-    constexpr(runa: arch == xtensa_lx7)
+    -- ESP32 (xtensa_lx6 and xtensa_lx7, an ESP-IDF app): the console of the IDF, one byte at a time
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
     {   extern int esp_rom_output_tx_one_char = fn(byte c); }
 
     extern int32 ReadFile = fn(ulong file, byte* data, uint32 size, uint32* done, ulong overlapped);
@@ -49,7 +49,7 @@ void write = fn(int fd, byte* data, uint size) {
     constexpr(runa: arch == llvm and os == NO_OS)
     {   __carla_board_write(data, size); }
 
-    constexpr(runa: arch == xtensa_lx7) {
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
         uint i = 0 as uint;
         while i < size { _ = esp_rom_output_tx_one_char(data[i]); i++; }
     }
@@ -76,7 +76,7 @@ int read = fn(int fd, byte* buf, uint size) {
     constexpr(runa: arch == llvm and os == NO_OS)
     {   return 0; }
 
-    constexpr(runa: arch == xtensa_lx7)
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7)
     {   return 0; }
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin)

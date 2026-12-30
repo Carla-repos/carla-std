@@ -42,7 +42,7 @@ void mem_copy = fn(byte* to, byte* from, ulong bytes) {
             i += 8;
         }
     }
-    constexpr(runa: arch == xtensa_lx7) {
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
         if .(.(to as ulong) | .(from as ulong)) & 3 == 0 {
             while i + 4 <= bytes {
             let d := .(to + i) as uint32*;
@@ -84,7 +84,7 @@ void mem_fill = fn(byte* to, byte value, ulong bytes) {
         }
         while i + 8 <= bytes { let at := .(to + i) as uint64*; at.* = pattern; i += 8; }
     }
-    constexpr(runa: arch == xtensa_lx7) {
+    constexpr(runa: arch == xtensa_lx6 or arch == xtensa_lx7) {
         if to as ulong & 3 == 0 {
             let pattern := .(value as uint8 as uint32) * 0x01010101;
             while i + 4 <= bytes { let at := .(to + i) as uint32*; at.* = pattern; i += 4; }

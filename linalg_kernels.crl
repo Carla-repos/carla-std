@@ -1,0 +1,303 @@
+-- The inner loops of `linalg`: what the rest of it is made of, in float64 (`_d`) and in float32 (`_s`).
+--
+--   la_dot      the sum of a[i] * b[i]                la_dot4    the same, of four lines with one vector
+--   la_axpy     y[i] += k * x[i]                      la_axpy4   four of them at the same time
+--   la_rotate   turns two lines, as Jacobi and QL do  la_root    the square root, of the processor if it has one
+--   la_fma_kernel  a piece of 6 x 8 (or 6 x 16) of a product of matrices
+--
+-- In x86_64 they have two forms, and `la_fast` says which one: with AVX2 and FMA, or the common one, that is
+-- also the one of the other processors. Both read the same places, and the last digits can change.
+
+constexpr(runa: arch == x86_64) {
+    -- 1 if there is AVX2 and FMA, and the system saves their registers. The answer stays in a word of the
+    -- program: it's asked only once.
+    bool la_fast = fn() {
+        let r := 0;
+        asm!(".ifndef la_cpu", ".lcomm la_cpu, 8", ".endif",
+             "mov {0:32}, dword ptr [rip + la_cpu]", "test {0:32}, {0:32}", "jnz 9f",
+             "mov r8, rbx", "mov r9d, 2",
+             "xor eax, eax", "cpuid", "cmp eax, 7", "jb 8f",
+             "mov eax, 1", "xor ecx, ecx", "cpuid", "and ecx, 0x18001000", "cmp ecx, 0x18001000", "jne 8f",       -- FMA, OSXSAVE and AVX
+             "xor ecx, ecx", "xgetbv", "and eax, 6", "cmp eax, 6", "jne 8f",
+             "mov eax, 7", "xor ecx, ecx", "cpuid", "test ebx, 32", "jz 8f",
+             "mov r9d, 1",
+             "8: mov rbx, r8", "mov dword ptr [rip + la_cpu], r9d", "mov {0:32}, r9d",
+             "9:", out(rsi) r, clobber(rax, rcx, rdx, r8, r9));
+        return .(r & 3) == 1;
+    }
+
+    float64 la_fma_dot_d = fn(float64* a, float64* b, ulong n) {
+        let s := 0.0; let x := a; let y := b; let left := n;
+        asm!("vxorpd ymm0, ymm0, ymm0", "vxorpd ymm1, ymm1, ymm1", "vxorpd ymm2, ymm2, ymm2", "vxorpd ymm3, ymm3, ymm3", "sub {3}, 16", "jb 3f",
+             "2:", "vmovupd ymm4, [{1} + 0]", "vfmadd231pd ymm0, ymm4, [{2} + 0]", "vmovupd ymm5, [{1} + 32]", "vfmadd231pd ymm1, ymm5, [{2} + 32]",
+             "vmovupd ymm6, [{1} + 64]", "vfmadd231pd ymm2, ymm6, [{2} + 64]", "vmovupd ymm7, [{1} + 96]", "vfmadd231pd ymm3, ymm7, [{2} + 96]",
+             "add {1}, 128", "add {2}, 128", "sub {3}, 16", "jae 2b", "3: add {3}, 16", "vaddpd ymm0, ymm0, ymm1", "vaddpd ymm2, ymm2, ymm3",
+             "vaddpd ymm0, ymm0, ymm2", "sub {3}, 4", "jb 5f", "4: vmovupd ymm4, [{1}]", "vfmadd231pd ymm0, ymm4, [{2}]", "add {1}, 32",
+             "add {2}, 32", "sub {3}, 4", "jae 4b", "5: add {3}, 4", "vextractf128 xmm15, ymm0, 1", "vaddpd xmm0, xmm0, xmm15",
+             "vunpckhpd xmm15, xmm0, xmm0", "vaddsd xmm0, xmm0, xmm15", "test {3}, {3}", "jz 7f", "6: vmovsd xmm4, [{1}]",
+             "vfmadd231sd xmm0, xmm4, [{2}]", "add {1}, 8", "add {2}, 8", "dec {3}", "jnz 6b", "7: vmovaps {0}, xmm0", "vzeroupper",
+             out(xmm8) s, inout(reg) x, inout(reg) y, inout(reg) left, clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm15));
+        return s;
+    }
+    void la_fma_dot4_d = fn(float64* a, ulong step, float64* x, ulong n, float64* out) {
+        let left := n; let bytes := step * 8;
+        asm!("lea r8, [{0} + {1} * 2]", "lea r9, [r8 + {1}]", "lea r10, [{0} + {1}]", "xor r11d, r11d", "vxorpd ymm0, ymm0, ymm0",
+             "vxorpd ymm1, ymm1, ymm1", "vxorpd ymm2, ymm2, ymm2", "vxorpd ymm3, ymm3, ymm3", "vxorpd ymm4, ymm4, ymm4", "vxorpd ymm5, ymm5, ymm5",
+             "vxorpd ymm6, ymm6, ymm6", "vxorpd ymm7, ymm7, ymm7", "sub {3}, 8", "jb 3f", "2: vmovupd ymm8, [{2} + r11]",
+             "vmovupd ymm9, [{2} + r11 + 32]", "vfmadd231pd ymm0, ymm8, [{0} + r11]", "vfmadd231pd ymm4, ymm9, [{0} + r11 + 32]",
+             "vfmadd231pd ymm1, ymm8, [r10 + r11]", "vfmadd231pd ymm5, ymm9, [r10 + r11 + 32]", "vfmadd231pd ymm2, ymm8, [r8 + r11]",
+             "vfmadd231pd ymm6, ymm9, [r8 + r11 + 32]", "vfmadd231pd ymm3, ymm8, [r9 + r11]", "vfmadd231pd ymm7, ymm9, [r9 + r11 + 32]",
+             "add r11, 64", "sub {3}, 8", "jae 2b", "3: add {3}, 8", "vaddpd ymm0, ymm0, ymm4", "vaddpd ymm1, ymm1, ymm5", "vaddpd ymm2, ymm2, ymm6",
+             "vaddpd ymm3, ymm3, ymm7", "cmp {3}, 4", "jb 5f", "vmovupd ymm8, [{2} + r11]", "vfmadd231pd ymm0, ymm8, [{0} + r11]",
+             "vfmadd231pd ymm1, ymm8, [r10 + r11]", "vfmadd231pd ymm2, ymm8, [r8 + r11]", "vfmadd231pd ymm3, ymm8, [r9 + r11]", "add r11, 32",
+             "sub {3}, 4", "5:", "vextractf128 xmm15, ymm0, 1", "vaddpd xmm0, xmm0, xmm15", "vunpckhpd xmm15, xmm0, xmm0",
+             "vaddsd xmm0, xmm0, xmm15", "vextractf128 xmm15, ymm1, 1", "vaddpd xmm1, xmm1, xmm15", "vunpckhpd xmm15, xmm1, xmm1",
+             "vaddsd xmm1, xmm1, xmm15", "vextractf128 xmm15, ymm2, 1", "vaddpd xmm2, xmm2, xmm15", "vunpckhpd xmm15, xmm2, xmm2",
+             "vaddsd xmm2, xmm2, xmm15", "vextractf128 xmm15, ymm3, 1", "vaddpd xmm3, xmm3, xmm15", "vunpckhpd xmm15, xmm3, xmm3",
+             "vaddsd xmm3, xmm3, xmm15", "test {3}, {3}", "jz 7f", "6: vmovsd xmm8, [{2} + r11]", "vfmadd231sd xmm0, xmm8, [{0} + r11]",
+             "vfmadd231sd xmm1, xmm8, [r10 + r11]", "vfmadd231sd xmm2, xmm8, [r8 + r11]", "vfmadd231sd xmm3, xmm8, [r9 + r11]", "add r11, 8",
+             "dec {3}", "jnz 6b", "7:", "vmovsd [{4} + 0], xmm0", "vmovsd [{4} + 8], xmm1", "vmovsd [{4} + 16], xmm2", "vmovsd [{4} + 24], xmm3",
+             "vzeroupper",
+             in(reg) a, in(reg) bytes, in(reg) x, inout(reg) left, in(reg) out, clobber(r8, r9, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm15));
+    }
+    void la_fma_axpy_d = fn(float64* y, float64* x, float64 k, ulong n) {
+        let to := y; let from := x; let left := n;
+        asm!("vbroadcastsd ymm0, {3}", "sub {2}, 16", "jb 3f", "2:", "vmovupd ymm1, [{0} + 0]", "vfmadd231pd ymm1, ymm0, [{1} + 0]",
+             "vmovupd ymm2, [{0} + 32]", "vfmadd231pd ymm2, ymm0, [{1} + 32]", "vmovupd ymm3, [{0} + 64]", "vfmadd231pd ymm3, ymm0, [{1} + 64]",
+             "vmovupd ymm4, [{0} + 96]", "vfmadd231pd ymm4, ymm0, [{1} + 96]", "vmovupd [{0} + 0], ymm1", "vmovupd [{0} + 32], ymm2",
+             "vmovupd [{0} + 64], ymm3", "vmovupd [{0} + 96], ymm4", "add {0}, 128", "add {1}, 128", "sub {2}, 16", "jae 2b", "3: add {2}, 16",
+             "sub {2}, 4", "jb 5f", "4: vmovupd ymm1, [{0}]", "vfmadd231pd ymm1, ymm0, [{1}]", "vmovupd [{0}], ymm1", "add {0}, 32", "add {1}, 32",
+             "sub {2}, 4", "jae 4b", "5: add {2}, 4", "jz 7f", "6: vmovsd xmm1, [{0}]", "vfmadd231sd xmm1, xmm0, [{1}]", "vmovsd [{0}], xmm1",
+             "add {0}, 8", "add {1}, 8", "dec {2}", "jnz 6b", "7: vzeroupper",
+             inout(reg) to, inout(reg) from, inout(reg) left, in(xmm8) k, clobber(xmm0, xmm1, xmm2, xmm3, xmm4));
+    }
+    void la_fma_axpy4_d = fn(float64* y, float64* x, ulong step, float64* k, ulong n) {
+        let left := n; let bytes := step * 8;
+        asm!("lea r8, [{1} + {2} * 2]", "lea r9, [r8 + {2}]", "lea r10, [{1} + {2}]", "xor r11d, r11d", "vbroadcastsd ymm0, [{3} + 0]",
+             "vbroadcastsd ymm1, [{3} + 8]", "vbroadcastsd ymm2, [{3} + 16]", "vbroadcastsd ymm3, [{3} + 24]", "sub {4}, 8", "jb 3f",
+             "2: vmovupd ymm4, [{0} + r11]", "vmovupd ymm5, [{0} + r11 + 32]", "vfmadd231pd ymm4, ymm0, [{1} + r11]",
+             "vfmadd231pd ymm5, ymm0, [{1} + r11 + 32]", "vfmadd231pd ymm4, ymm1, [r10 + r11]", "vfmadd231pd ymm5, ymm1, [r10 + r11 + 32]",
+             "vfmadd231pd ymm4, ymm2, [r8 + r11]", "vfmadd231pd ymm5, ymm2, [r8 + r11 + 32]", "vfmadd231pd ymm4, ymm3, [r9 + r11]",
+             "vfmadd231pd ymm5, ymm3, [r9 + r11 + 32]", "vmovupd [{0} + r11], ymm4", "vmovupd [{0} + r11 + 32], ymm5", "add r11, 64", "sub {4}, 8",
+             "jae 2b", "3: add {4}, 8", "cmp {4}, 4", "jb 5f", "vmovupd ymm4, [{0} + r11]", "vfmadd231pd ymm4, ymm0, [{1} + r11]",
+             "vfmadd231pd ymm4, ymm1, [r10 + r11]", "vfmadd231pd ymm4, ymm2, [r8 + r11]", "vfmadd231pd ymm4, ymm3, [r9 + r11]",
+             "vmovupd [{0} + r11], ymm4", "add r11, 32", "sub {4}, 4", "5: test {4}, {4}", "jz 7f", "6: vmovsd xmm4, [{0} + r11]",
+             "vfmadd231sd xmm4, xmm0, [{1} + r11]", "vfmadd231sd xmm4, xmm1, [r10 + r11]", "vfmadd231sd xmm4, xmm2, [r8 + r11]",
+             "vfmadd231sd xmm4, xmm3, [r9 + r11]", "vmovsd [{0} + r11], xmm4", "add r11, 8", "dec {4}", "jnz 6b", "7: vzeroupper",
+             in(reg) y, in(reg) x, in(reg) bytes, in(reg) k, inout(reg) left, clobber(r8, r9, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5));
+    }
+    void la_fma_rotate_d = fn(float64* x, float64* y, float64 c, float64 s, ulong n) {
+        let a := x; let b := y; let left := n;
+        asm!("vbroadcastsd ymm0, {3}", "vbroadcastsd ymm1, {4}", "sub {2}, 4", "jb 5f", "4: vmovupd ymm2, [{0}]", "vmovupd ymm3, [{1}]",
+             "vmulpd ymm4, ymm1, ymm3", "vmulpd ymm5, ymm1, ymm2", "vfmadd231pd ymm4, ymm0, ymm2", "vfmsub231pd ymm5, ymm0, ymm3",
+             "vmovupd [{0}], ymm4", "vmovupd [{1}], ymm5", "add {0}, 32", "add {1}, 32", "sub {2}, 4", "jae 4b", "5: add {2}, 4", "jz 7f",
+             "6: vmovsd xmm2, [{0}]", "vmovsd xmm3, [{1}]", "vmulsd xmm4, xmm1, xmm3", "vmulsd xmm5, xmm1, xmm2", "vfmadd231sd xmm4, xmm0, xmm2",
+             "vfmsub231sd xmm5, xmm0, xmm3", "vmovsd [{0}], xmm4", "vmovsd [{1}], xmm5", "add {0}, 8", "add {1}, 8", "dec {2}", "jnz 6b",
+             "7: vzeroupper",
+             inout(reg) a, inout(reg) b, inout(reg) left, in(xmm8) c, in(xmm9) s, clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5));
+    }
+    void la_fma_wave_d = fn(float64* from, ulong step, ulong count, float64* turns) {
+        let at := from; let bytes := step * 8; let left := count; let t := turns;
+        asm!("vmovupd ymm0, [{0} + 0]", "vmovupd ymm1, [{0} + 32]", "vmovupd ymm2, [{0} + 64]", "2:", "vbroadcastsd ymm3, [{3}]",
+             "vbroadcastsd ymm4, [{3} + 8]", "mov r8, {0}", "sub {0}, {1}", "vmovupd ymm5, [{0} + 0]", "vmulpd ymm8, ymm4, ymm5",
+             "vmulpd ymm11, ymm4, ymm0", "vfmadd231pd ymm8, ymm3, ymm0", "vfmsub213pd ymm5, ymm3, ymm11", "vmovupd [r8 + 0], ymm8",
+             "vmovapd ymm0, ymm5", "vmovupd ymm6, [{0} + 32]", "vmulpd ymm9, ymm4, ymm6", "vmulpd ymm12, ymm4, ymm1", "vfmadd231pd ymm9, ymm3, ymm1",
+             "vfmsub213pd ymm6, ymm3, ymm12", "vmovupd [r8 + 32], ymm9", "vmovapd ymm1, ymm6", "vmovupd ymm7, [{0} + 64]",
+             "vmulpd ymm10, ymm4, ymm7", "vmulpd ymm13, ymm4, ymm2", "vfmadd231pd ymm10, ymm3, ymm2", "vfmsub213pd ymm7, ymm3, ymm13",
+             "vmovupd [r8 + 64], ymm10", "vmovapd ymm2, ymm7", "add {3}, 16", "dec {2}", "jnz 2b", "vmovupd [{0} + 0], ymm0",
+             "vmovupd [{0} + 32], ymm1", "vmovupd [{0} + 64], ymm2", "vzeroupper",
+             inout(reg) at, in(reg) bytes, inout(reg) left, inout(reg) t, clobber(r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13));
+    }
+    -- c[i][j] += alpha * the sum in p of a[i * line_a + p * next_a] * b[p * next_b + j], for 6 lines and 8 columns
+    void la_fma_kernel_d = fn(float64* a, ulong line_a, ulong next_a, float64* b, ulong next_b, ulong k, float64* alpha, float64* c, ulong line_c) {
+        let x := a; let y := b; let left := k; let to := c;
+        let la := line_a * 8; let na := next_a * 8; let nb := next_b * 8; let lc := line_c * 8;
+        asm!("lea r8, [{4} + {4} * 2]", "add r8, {0}", "vxorpd ymm4, ymm4, ymm4", "vxorpd ymm5, ymm5, ymm5", "vxorpd ymm6, ymm6, ymm6",
+             "vxorpd ymm7, ymm7, ymm7", "vxorpd ymm8, ymm8, ymm8", "vxorpd ymm9, ymm9, ymm9", "vxorpd ymm10, ymm10, ymm10",
+             "vxorpd ymm11, ymm11, ymm11", "vxorpd ymm12, ymm12, ymm12", "vxorpd ymm13, ymm13, ymm13", "vxorpd ymm14, ymm14, ymm14",
+             "vxorpd ymm15, ymm15, ymm15", "mov r9, {3}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "2:", "vmovupd ymm0, [{1}]", "vmovupd ymm1, [{1} + 32]", "vbroadcastsd ymm2, [{0}]",
+             "vbroadcastsd ymm3, [{0} + {4}]", "vfmadd231pd ymm4, ymm2, ymm0", "vfmadd231pd ymm5, ymm2, ymm1", "vfmadd231pd ymm6, ymm3, ymm0",
+             "vfmadd231pd ymm7, ymm3, ymm1", "vbroadcastsd ymm2, [{0} + {4} * 2]", "vbroadcastsd ymm3, [r8]", "vfmadd231pd ymm8, ymm2, ymm0",
+             "vfmadd231pd ymm9, ymm2, ymm1", "vfmadd231pd ymm10, ymm3, ymm0", "vfmadd231pd ymm11, ymm3, ymm1", "vbroadcastsd ymm2, [r8 + {4}]",
+             "vbroadcastsd ymm3, [r8 + {4} * 2]", "vfmadd231pd ymm12, ymm2, ymm0", "vfmadd231pd ymm13, ymm2, ymm1", "vfmadd231pd ymm14, ymm3, ymm0",
+             "vfmadd231pd ymm15, ymm3, ymm1", "add {0}, {5}", "add r8, {5}", "add {1}, {6}", "dec {2}", "jnz 2b", "vbroadcastsd ymm0, [{8}]",
+             "vfmadd213pd ymm4, ymm0, [{3}]", "vfmadd213pd ymm5, ymm0, [{3} + 32]", "vmovupd [{3}], ymm4", "vmovupd [{3} + 32], ymm5",
+             "add {3}, {7}", "vfmadd213pd ymm6, ymm0, [{3}]", "vfmadd213pd ymm7, ymm0, [{3} + 32]", "vmovupd [{3}], ymm6",
+             "vmovupd [{3} + 32], ymm7", "add {3}, {7}", "vfmadd213pd ymm8, ymm0, [{3}]", "vfmadd213pd ymm9, ymm0, [{3} + 32]",
+             "vmovupd [{3}], ymm8", "vmovupd [{3} + 32], ymm9", "add {3}, {7}", "vfmadd213pd ymm10, ymm0, [{3}]",
+             "vfmadd213pd ymm11, ymm0, [{3} + 32]", "vmovupd [{3}], ymm10", "vmovupd [{3} + 32], ymm11", "add {3}, {7}",
+             "vfmadd213pd ymm12, ymm0, [{3}]", "vfmadd213pd ymm13, ymm0, [{3} + 32]", "vmovupd [{3}], ymm12", "vmovupd [{3} + 32], ymm13",
+             "add {3}, {7}", "vfmadd213pd ymm14, ymm0, [{3}]", "vfmadd213pd ymm15, ymm0, [{3} + 32]", "vmovupd [{3}], ymm14",
+             "vmovupd [{3} + 32], ymm15", "vzeroupper",
+             inout(reg) x, inout(reg) y, inout(reg) left, inout(reg) to, in(reg) la, in(reg) na, in(reg) nb, in(reg) lc, in(reg) alpha,
+             clobber(r8, r9, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15));
+    }
+    float32 la_fma_dot_s = fn(float32* a, float32* b, ulong n) {
+        let s := 0.0 as float32; let x := a; let y := b; let left := n;
+        asm!("vxorps ymm0, ymm0, ymm0", "vxorps ymm1, ymm1, ymm1", "vxorps ymm2, ymm2, ymm2", "vxorps ymm3, ymm3, ymm3", "sub {3}, 32", "jb 3f",
+             "2:", "vmovups ymm4, [{1} + 0]", "vfmadd231ps ymm0, ymm4, [{2} + 0]", "vmovups ymm5, [{1} + 32]", "vfmadd231ps ymm1, ymm5, [{2} + 32]",
+             "vmovups ymm6, [{1} + 64]", "vfmadd231ps ymm2, ymm6, [{2} + 64]", "vmovups ymm7, [{1} + 96]", "vfmadd231ps ymm3, ymm7, [{2} + 96]",
+             "add {1}, 128", "add {2}, 128", "sub {3}, 32", "jae 2b", "3: add {3}, 32", "vaddps ymm0, ymm0, ymm1", "vaddps ymm2, ymm2, ymm3",
+             "vaddps ymm0, ymm0, ymm2", "sub {3}, 8", "jb 5f", "4: vmovups ymm4, [{1}]", "vfmadd231ps ymm0, ymm4, [{2}]", "add {1}, 32",
+             "add {2}, 32", "sub {3}, 8", "jae 4b", "5: add {3}, 8", "vextractf128 xmm15, ymm0, 1", "vaddps xmm0, xmm0, xmm15",
+             "vmovhlps xmm15, xmm0, xmm0", "vaddps xmm0, xmm0, xmm15", "vshufps xmm15, xmm0, xmm0, 1", "vaddss xmm0, xmm0, xmm15", "test {3}, {3}",
+             "jz 7f", "6: vmovss xmm4, [{1}]", "vfmadd231ss xmm0, xmm4, [{2}]", "add {1}, 4", "add {2}, 4", "dec {3}", "jnz 6b",
+             "7: vmovaps {0}, xmm0", "vzeroupper",
+             out(xmm8) s, inout(reg) x, inout(reg) y, inout(reg) left, clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm15));
+        return s;
+    }
+    void la_fma_dot4_s = fn(float32* a, ulong step, float32* x, ulong n, float32* out) {
+        let left := n; let bytes := step * 4;
+        asm!("lea r8, [{0} + {1} * 2]", "lea r9, [r8 + {1}]", "lea r10, [{0} + {1}]", "xor r11d, r11d", "vxorps ymm0, ymm0, ymm0",
+             "vxorps ymm1, ymm1, ymm1", "vxorps ymm2, ymm2, ymm2", "vxorps ymm3, ymm3, ymm3", "vxorps ymm4, ymm4, ymm4", "vxorps ymm5, ymm5, ymm5",
+             "vxorps ymm6, ymm6, ymm6", "vxorps ymm7, ymm7, ymm7", "sub {3}, 16", "jb 3f", "2: vmovups ymm8, [{2} + r11]",
+             "vmovups ymm9, [{2} + r11 + 32]", "vfmadd231ps ymm0, ymm8, [{0} + r11]", "vfmadd231ps ymm4, ymm9, [{0} + r11 + 32]",
+             "vfmadd231ps ymm1, ymm8, [r10 + r11]", "vfmadd231ps ymm5, ymm9, [r10 + r11 + 32]", "vfmadd231ps ymm2, ymm8, [r8 + r11]",
+             "vfmadd231ps ymm6, ymm9, [r8 + r11 + 32]", "vfmadd231ps ymm3, ymm8, [r9 + r11]", "vfmadd231ps ymm7, ymm9, [r9 + r11 + 32]",
+             "add r11, 64", "sub {3}, 16", "jae 2b", "3: add {3}, 16", "vaddps ymm0, ymm0, ymm4", "vaddps ymm1, ymm1, ymm5",
+             "vaddps ymm2, ymm2, ymm6", "vaddps ymm3, ymm3, ymm7", "cmp {3}, 8", "jb 5f", "vmovups ymm8, [{2} + r11]",
+             "vfmadd231ps ymm0, ymm8, [{0} + r11]", "vfmadd231ps ymm1, ymm8, [r10 + r11]", "vfmadd231ps ymm2, ymm8, [r8 + r11]",
+             "vfmadd231ps ymm3, ymm8, [r9 + r11]", "add r11, 32", "sub {3}, 8", "5:", "vextractf128 xmm15, ymm0, 1", "vaddps xmm0, xmm0, xmm15",
+             "vmovhlps xmm15, xmm0, xmm0", "vaddps xmm0, xmm0, xmm15", "vshufps xmm15, xmm0, xmm0, 1", "vaddss xmm0, xmm0, xmm15",
+             "vextractf128 xmm15, ymm1, 1", "vaddps xmm1, xmm1, xmm15", "vmovhlps xmm15, xmm1, xmm1", "vaddps xmm1, xmm1, xmm15",
+             "vshufps xmm15, xmm1, xmm1, 1", "vaddss xmm1, xmm1, xmm15", "vextractf128 xmm15, ymm2, 1", "vaddps xmm2, xmm2, xmm15",
+             "vmovhlps xmm15, xmm2, xmm2", "vaddps xmm2, xmm2, xmm15", "vshufps xmm15, xmm2, xmm2, 1", "vaddss xmm2, xmm2, xmm15",
+             "vextractf128 xmm15, ymm3, 1", "vaddps xmm3, xmm3, xmm15", "vmovhlps xmm15, xmm3, xmm3", "vaddps xmm3, xmm3, xmm15",
+             "vshufps xmm15, xmm3, xmm3, 1", "vaddss xmm3, xmm3, xmm15", "test {3}, {3}", "jz 7f", "6: vmovss xmm8, [{2} + r11]",
+             "vfmadd231ss xmm0, xmm8, [{0} + r11]", "vfmadd231ss xmm1, xmm8, [r10 + r11]", "vfmadd231ss xmm2, xmm8, [r8 + r11]",
+             "vfmadd231ss xmm3, xmm8, [r9 + r11]", "add r11, 4", "dec {3}", "jnz 6b", "7:", "vmovss [{4} + 0], xmm0", "vmovss [{4} + 4], xmm1",
+             "vmovss [{4} + 8], xmm2", "vmovss [{4} + 12], xmm3", "vzeroupper",
+             in(reg) a, in(reg) bytes, in(reg) x, inout(reg) left, in(reg) out, clobber(r8, r9, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm15));
+    }
+    void la_fma_axpy_s = fn(float32* y, float32* x, float32 k, ulong n) {
+        let to := y; let from := x; let left := n;
+        asm!("vbroadcastss ymm0, {3}", "sub {2}, 32", "jb 3f", "2:", "vmovups ymm1, [{0} + 0]", "vfmadd231ps ymm1, ymm0, [{1} + 0]",
+             "vmovups ymm2, [{0} + 32]", "vfmadd231ps ymm2, ymm0, [{1} + 32]", "vmovups ymm3, [{0} + 64]", "vfmadd231ps ymm3, ymm0, [{1} + 64]",
+             "vmovups ymm4, [{0} + 96]", "vfmadd231ps ymm4, ymm0, [{1} + 96]", "vmovups [{0} + 0], ymm1", "vmovups [{0} + 32], ymm2",
+             "vmovups [{0} + 64], ymm3", "vmovups [{0} + 96], ymm4", "add {0}, 128", "add {1}, 128", "sub {2}, 32", "jae 2b", "3: add {2}, 32",
+             "sub {2}, 8", "jb 5f", "4: vmovups ymm1, [{0}]", "vfmadd231ps ymm1, ymm0, [{1}]", "vmovups [{0}], ymm1", "add {0}, 32", "add {1}, 32",
+             "sub {2}, 8", "jae 4b", "5: add {2}, 8", "jz 7f", "6: vmovss xmm1, [{0}]", "vfmadd231ss xmm1, xmm0, [{1}]", "vmovss [{0}], xmm1",
+             "add {0}, 4", "add {1}, 4", "dec {2}", "jnz 6b", "7: vzeroupper",
+             inout(reg) to, inout(reg) from, inout(reg) left, in(xmm8) k, clobber(xmm0, xmm1, xmm2, xmm3, xmm4));
+    }
+    void la_fma_axpy4_s = fn(float32* y, float32* x, ulong step, float32* k, ulong n) {
+        let left := n; let bytes := step * 4;
+        asm!("lea r8, [{1} + {2} * 2]", "lea r9, [r8 + {2}]", "lea r10, [{1} + {2}]", "xor r11d, r11d", "vbroadcastss ymm0, [{3} + 0]",
+             "vbroadcastss ymm1, [{3} + 4]", "vbroadcastss ymm2, [{3} + 8]", "vbroadcastss ymm3, [{3} + 12]", "sub {4}, 16", "jb 3f",
+             "2: vmovups ymm4, [{0} + r11]", "vmovups ymm5, [{0} + r11 + 32]", "vfmadd231ps ymm4, ymm0, [{1} + r11]",
+             "vfmadd231ps ymm5, ymm0, [{1} + r11 + 32]", "vfmadd231ps ymm4, ymm1, [r10 + r11]", "vfmadd231ps ymm5, ymm1, [r10 + r11 + 32]",
+             "vfmadd231ps ymm4, ymm2, [r8 + r11]", "vfmadd231ps ymm5, ymm2, [r8 + r11 + 32]", "vfmadd231ps ymm4, ymm3, [r9 + r11]",
+             "vfmadd231ps ymm5, ymm3, [r9 + r11 + 32]", "vmovups [{0} + r11], ymm4", "vmovups [{0} + r11 + 32], ymm5", "add r11, 64", "sub {4}, 16",
+             "jae 2b", "3: add {4}, 16", "cmp {4}, 8", "jb 5f", "vmovups ymm4, [{0} + r11]", "vfmadd231ps ymm4, ymm0, [{1} + r11]",
+             "vfmadd231ps ymm4, ymm1, [r10 + r11]", "vfmadd231ps ymm4, ymm2, [r8 + r11]", "vfmadd231ps ymm4, ymm3, [r9 + r11]",
+             "vmovups [{0} + r11], ymm4", "add r11, 32", "sub {4}, 8", "5: test {4}, {4}", "jz 7f", "6: vmovss xmm4, [{0} + r11]",
+             "vfmadd231ss xmm4, xmm0, [{1} + r11]", "vfmadd231ss xmm4, xmm1, [r10 + r11]", "vfmadd231ss xmm4, xmm2, [r8 + r11]",
+             "vfmadd231ss xmm4, xmm3, [r9 + r11]", "vmovss [{0} + r11], xmm4", "add r11, 4", "dec {4}", "jnz 6b", "7: vzeroupper",
+             in(reg) y, in(reg) x, in(reg) bytes, in(reg) k, inout(reg) left, clobber(r8, r9, r10, r11, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5));
+    }
+    void la_fma_rotate_s = fn(float32* x, float32* y, float32 c, float32 s, ulong n) {
+        let a := x; let b := y; let left := n;
+        asm!("vbroadcastss ymm0, {3}", "vbroadcastss ymm1, {4}", "sub {2}, 8", "jb 5f", "4: vmovups ymm2, [{0}]", "vmovups ymm3, [{1}]",
+             "vmulps ymm4, ymm1, ymm3", "vmulps ymm5, ymm1, ymm2", "vfmadd231ps ymm4, ymm0, ymm2", "vfmsub231ps ymm5, ymm0, ymm3",
+             "vmovups [{0}], ymm4", "vmovups [{1}], ymm5", "add {0}, 32", "add {1}, 32", "sub {2}, 8", "jae 4b", "5: add {2}, 8", "jz 7f",
+             "6: vmovss xmm2, [{0}]", "vmovss xmm3, [{1}]", "vmulss xmm4, xmm1, xmm3", "vmulss xmm5, xmm1, xmm2", "vfmadd231ss xmm4, xmm0, xmm2",
+             "vfmsub231ss xmm5, xmm0, xmm3", "vmovss [{0}], xmm4", "vmovss [{1}], xmm5", "add {0}, 4", "add {1}, 4", "dec {2}", "jnz 6b",
+             "7: vzeroupper",
+             inout(reg) a, inout(reg) b, inout(reg) left, in(xmm8) c, in(xmm9) s, clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm5));
+    }
+    void la_fma_wave_s = fn(float32* from, ulong step, ulong count, float32* turns) {
+        let at := from; let bytes := step * 4; let left := count; let t := turns;
+        asm!("vmovups ymm0, [{0} + 0]", "vmovups ymm1, [{0} + 32]", "vmovups ymm2, [{0} + 64]", "2:", "vbroadcastss ymm3, [{3}]",
+             "vbroadcastss ymm4, [{3} + 4]", "mov r8, {0}", "sub {0}, {1}", "vmovups ymm5, [{0} + 0]", "vmulps ymm8, ymm4, ymm5",
+             "vmulps ymm11, ymm4, ymm0", "vfmadd231ps ymm8, ymm3, ymm0", "vfmsub213ps ymm5, ymm3, ymm11", "vmovups [r8 + 0], ymm8",
+             "vmovaps ymm0, ymm5", "vmovups ymm6, [{0} + 32]", "vmulps ymm9, ymm4, ymm6", "vmulps ymm12, ymm4, ymm1", "vfmadd231ps ymm9, ymm3, ymm1",
+             "vfmsub213ps ymm6, ymm3, ymm12", "vmovups [r8 + 32], ymm9", "vmovaps ymm1, ymm6", "vmovups ymm7, [{0} + 64]",
+             "vmulps ymm10, ymm4, ymm7", "vmulps ymm13, ymm4, ymm2", "vfmadd231ps ymm10, ymm3, ymm2", "vfmsub213ps ymm7, ymm3, ymm13",
+             "vmovups [r8 + 64], ymm10", "vmovaps ymm2, ymm7", "add {3}, 8", "dec {2}", "jnz 2b", "vmovups [{0} + 0], ymm0",
+             "vmovups [{0} + 32], ymm1", "vmovups [{0} + 64], ymm2", "vzeroupper",
+             inout(reg) at, in(reg) bytes, inout(reg) left, inout(reg) t, clobber(r8, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13));
+    }
+    -- c[i][j] += alpha * the sum in p of a[i * line_a + p * next_a] * b[p * next_b + j], for 6 lines and 16 columns
+    void la_fma_kernel_s = fn(float32* a, ulong line_a, ulong next_a, float32* b, ulong next_b, ulong k, float32* alpha, float32* c, ulong line_c) {
+        let x := a; let y := b; let left := k; let to := c;
+        let la := line_a * 4; let na := next_a * 4; let nb := next_b * 4; let lc := line_c * 4;
+        asm!("lea r8, [{4} + {4} * 2]", "add r8, {0}", "vxorps ymm4, ymm4, ymm4", "vxorps ymm5, ymm5, ymm5", "vxorps ymm6, ymm6, ymm6",
+             "vxorps ymm7, ymm7, ymm7", "vxorps ymm8, ymm8, ymm8", "vxorps ymm9, ymm9, ymm9", "vxorps ymm10, ymm10, ymm10",
+             "vxorps ymm11, ymm11, ymm11", "vxorps ymm12, ymm12, ymm12", "vxorps ymm13, ymm13, ymm13", "vxorps ymm14, ymm14, ymm14",
+             "vxorps ymm15, ymm15, ymm15", "mov r9, {3}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]", "prefetcht0 [r9 + 56]", "add r9, {7}", "prefetcht0 [r9]",
+             "prefetcht0 [r9 + 56]", "2:", "vmovups ymm0, [{1}]", "vmovups ymm1, [{1} + 32]", "vbroadcastss ymm2, [{0}]",
+             "vbroadcastss ymm3, [{0} + {4}]", "vfmadd231ps ymm4, ymm2, ymm0", "vfmadd231ps ymm5, ymm2, ymm1", "vfmadd231ps ymm6, ymm3, ymm0",
+             "vfmadd231ps ymm7, ymm3, ymm1", "vbroadcastss ymm2, [{0} + {4} * 2]", "vbroadcastss ymm3, [r8]", "vfmadd231ps ymm8, ymm2, ymm0",
+             "vfmadd231ps ymm9, ymm2, ymm1", "vfmadd231ps ymm10, ymm3, ymm0", "vfmadd231ps ymm11, ymm3, ymm1", "vbroadcastss ymm2, [r8 + {4}]",
+             "vbroadcastss ymm3, [r8 + {4} * 2]", "vfmadd231ps ymm12, ymm2, ymm0", "vfmadd231ps ymm13, ymm2, ymm1", "vfmadd231ps ymm14, ymm3, ymm0",
+             "vfmadd231ps ymm15, ymm3, ymm1", "add {0}, {5}", "add r8, {5}", "add {1}, {6}", "dec {2}", "jnz 2b", "vbroadcastss ymm0, [{8}]",
+             "vfmadd213ps ymm4, ymm0, [{3}]", "vfmadd213ps ymm5, ymm0, [{3} + 32]", "vmovups [{3}], ymm4", "vmovups [{3} + 32], ymm5",
+             "add {3}, {7}", "vfmadd213ps ymm6, ymm0, [{3}]", "vfmadd213ps ymm7, ymm0, [{3} + 32]", "vmovups [{3}], ymm6",
+             "vmovups [{3} + 32], ymm7", "add {3}, {7}", "vfmadd213ps ymm8, ymm0, [{3}]", "vfmadd213ps ymm9, ymm0, [{3} + 32]",
+             "vmovups [{3}], ymm8", "vmovups [{3} + 32], ymm9", "add {3}, {7}", "vfmadd213ps ymm10, ymm0, [{3}]",
+             "vfmadd213ps ymm11, ymm0, [{3} + 32]", "vmovups [{3}], ymm10", "vmovups [{3} + 32], ymm11", "add {3}, {7}",
+             "vfmadd213ps ymm12, ymm0, [{3}]", "vfmadd213ps ymm13, ymm0, [{3} + 32]", "vmovups [{3}], ymm12", "vmovups [{3} + 32], ymm13",
+             "add {3}, {7}", "vfmadd213ps ymm14, ymm0, [{3}]", "vfmadd213ps ymm15, ymm0, [{3} + 32]", "vmovups [{3}], ymm14",
+             "vmovups [{3} + 32], ymm15", "vzeroupper",
+             inout(reg) x, inout(reg) y, inout(reg) left, inout(reg) to, in(reg) la, in(reg) na, in(reg) nb, in(reg) lc, in(reg) alpha,
+             clobber(r8, r9, xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15));
+    }
+}
+constexpr(runa: arch ~= x86_64) { bool la_fast = fn() { false } }
+-- 64 words of the program, that start at zero: the blocks of memory that `linalg` keeps to use again
+constexpr(runa: arch == x86_64) { ulong* la_kept = fn() { asm!(".ifndef la_shelf", ".lcomm la_shelf, 512", ".endif", "lea {0}, [rip + la_shelf]", out(reg) ulong*) } }
+
+constexpr(runa: arch == x86_64) { float64 la_root = fn(float64 x) { asm!("sqrtsd {0}, {1}", out(vreg) float64, in(vreg) x) } }
+constexpr(runa: arch == aarch64) { float64 la_root = fn(float64 x) { asm!("fsqrt {0:64}, {1:64}", out(vreg) float64, in(vreg) x) } }
+constexpr(runa: arch ~= x86_64 and arch ~= aarch64) { ..@import("math"); float64 la_root = fn(float64 x) { math_sqrt(x) } }
+
+-- The common form. Morgana makes the loops without a sum of 16 or 32 bytes at a time where it can; the sums are in 4 parts.
+@for |t, T| in (|d, float64|, |s, float32|) {
+    $T la_dot_$t = fn($T* a, $T* b, ulong n) {
+        constexpr(runa: arch == x86_64) { if la_fast() : return la_fma_dot_$t(a, b, n); }
+        let p := 0.0 as $T; let q := 0.0 as $T; let r := 0.0 as $T; let s := 0.0 as $T; let i := 0 as ulong;
+        while i + 4 <= n {
+            p = p + a[i] * b[i]; q = q + a[i + 1] * b[i + 1]; r = r + a[i + 2] * b[i + 2]; s = s + a[i + 3] * b[i + 3];
+            i += 4;
+        }
+        while i < n { p = p + a[i] * b[i]; i++; }
+        return .(p + q) + .(r + s);
+    }
+    -- out[r] = the line r of `a` with x. `step`: from one line to the next.
+    void la_dot4_$t = fn($T* a, ulong step, $T* x, ulong n, $T* out) {
+        constexpr(runa: arch == x86_64) { if la_fast() { la_fma_dot4_$t(a, step, x, n, out); return; } }
+        let r := 0 as ulong;
+        while r < 4 { out[r] = la_dot_$t(a + r * step, x, n); r++; }
+    }
+    void la_axpy_$t = fn($T* y, $T* x, $T k, ulong n) {
+        constexpr(runa: arch == x86_64) { if la_fast() { la_fma_axpy_$t(y, x, k, n); return; } }
+        let i := 0 as ulong;
+        while i < n { y[i] = y[i] + k * x[i]; i++; }
+    }
+    -- y += k[0] * x + k[1] * the next line + ...
+    void la_axpy4_$t = fn($T* y, $T* x, ulong step, $T* k, ulong n) {
+        constexpr(runa: arch == x86_64) { if la_fast() { la_fma_axpy4_$t(y, x, step, k, n); return; } }
+        let b := x + step; let c := b + step; let d := c + step; let k0 := k[0]; let k1 := k[1]; let k2 := k[2]; let k3 := k[3]; let i := 0 as ulong;
+        while i < n { y[i] = y[i] + k0 * x[i] + k1 * b[i] + k2 * c[i] + k3 * d[i]; i++; }
+    }
+    -- x = c * x + s * y, and y = c * y - s * x
+    void la_rotate_$t = fn($T* x, $T* y, $T c, $T s, ulong n) {
+        constexpr(runa: arch == x86_64) { if la_fast() { la_fma_rotate_$t(x, y, c, s, n); return; } }
+        let i := 0 as ulong;
+        while i < n { let p := x[i]; let q := y[i]; x[i] = c * p + s * q; y[i] = c * q - s * p; i++; }
+    }
+    -- The rotations of (from, the line before it), (that one, the one before)... `turns` has a cosine and a sine for each.
+    -- The three registers of the kernel are `wide` columns; the ones that are left go one by one.
+    void la_wave_$t = fn($T* from, ulong step, ulong count, $T* turns, ulong w) {
+        let j := 0 as ulong; let some := .(@sizeof($T) as ulong); let wide := .(96 as ulong) / some;
+        constexpr(runa: arch == x86_64) { if la_fast() { while j + wide <= w { la_fma_wave_$t(from + j, step, count, turns); j += wide; } } }
+        if j == w : return;
+        let k := 0 as ulong; let x := from + j;
+        while k < count { let y := .(x as ulong - step * some) as $T*; la_rotate_$t(x, y, turns[2 * k], turns[2 * k + 1], w - j); x = y; k++; }
+    }
+}

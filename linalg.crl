@@ -1,0 +1,1228 @@
+-- Linear algebra: vectors, matrices and tensors of any size, in float64 and in float32.
+--
+--     let a := mat.from(&items as float64*, 3 as ulong, 3 as ulong);
+--     let c := a.mul(b);                                  -- a new one: `c.deinit()` when it's over
+--     if var x, ok := a.solve(v); ok { ... }
+--
+--   vec  mat  tensor         float64
+--   vecf matf tensorf        float32: half of the memory, and twice as fast
+--
+--   vec      init from filled range copy deinit  at set size items slice(view)
+--            add sub times over scaled  add_scaled(in place) scale  dot norm norm_1 max_abs sum mean min max
+--            index_of_max  normalized cross outer distance cosine near
+--   mat      init from filled identity copy deinit  at set lines columns step  line(view) column block(view) transposed
+--            add sub times over scaled  add_scaled scale  mul mul_add(in place) mul_vec vec_mul power
+--            dot norm norm_1 norm_inf max_abs trace near
+--            lu det solve inverse  cholesky  qr least_squares  eigen_symmetric  svd rank condition pseudo_inverse
+--   tensor   init(up to 4 sizes, or a list) from filled copy deinit  rank size count at set
+--            reshape permute slice select expand (views: they share the items)
+--            add sub times over (with broadcast) scaled  sum mean min max (all, or along one axis)
+--            matmul(in batches) contract  einsum("bij,bjk->bik", a, b)
+--
+-- What makes a new one gives it to you, and `deinit` frees it. A view shares the items of another: it isn't freed, and
+-- it dies with the other. The sizes that don't fit end the program with a `panic!` that says it.
+--
+-- It is made as BLAS and LAPACK are: a product goes in blocks that fit in the caches, and all the big ones (`lu`,
+-- `cholesky`, `qr`, `solve`...) are made of products. In x86_64 with AVX2 and FMA it uses them, asked when the program
+-- runs. `parallel_linalg` does it in all the cores. The small ones that have a fixed size, without memory of the
+-- heap, are in `linalg_small`.
+
+@outside {
+    ..@import("memory");
+    ..@import("mem");
+    our ..@import("linalg_kernels");
+}
+
+const LA_MOST := 8;                             -- the axes of a tensor
+const LA_EPS_d := 2.220446049250313e-16;        -- from 1 to the next number
+const LA_EPS_s := 1.1920928955078125e-7;
+const LA_LITTLE := 1.0e-30;                     -- between these two, a sum of squares lost nothing, also in float32
+const LA_HUGE   := 1.0e30;
+
+void la_need = fn(bool good, c_strz why) { if !good { panic!(why); } }
+
+-- Memory aligned to 64 bytes, so no number is in two lines of the cache, and with anything in it. The address of `alloc`
+-- and the size stay before it. To ask the system for memory takes longer than most of the operations of a small matrix, so
+-- in x86_64 up to 4 blocks of each power of 2, from 1 KB to 16 MB, stay to be used again. `la_forget` gives them back.
+byte* la_place = fn(ulong bytes) {
+    let raw := alloc(bytes + 128) as ulong;
+    let at := .(raw + 127) / 64 * 64; let before := .(at - 16) as ulong*;
+    before[0] = bytes; before[1] = raw;
+    return at as byte*;
+}
+constexpr(runa: arch == x86_64) {
+    byte* la_take = fn(ulong bytes) {
+        let size := 1024 as ulong; let k := 0;
+        while size < bytes && k < 15 { size = size * 2; k++; }
+        if size < bytes : return la_place(bytes);
+        let shelf := la_kept() + k * 4; let i := 0;
+        while i < 4 { if atomic! load(shelf + i, .monotonic) != 0 { let old := atomic! swap(shelf + i, 0 as ulong, .acquire); if old != 0 : return old as byte*; } i++; }
+        return la_place(size);
+    }
+    void la_give = fn(byte* at) {
+        if at == nullptr as byte* : return;
+        let before := .(at as ulong - 16) as ulong*; let size := before[0]; let k := 0; let some := 1024 as ulong;
+        while some < size && k < 15 { some = some * 2; k++; }
+        if some == size {
+            let shelf := la_kept() + k * 4; let i := 0;
+            while i < 4 { if atomic! load(shelf + i, .monotonic) == 0 && atomic! cas(shelf + i, 0 as ulong, at as ulong, .acq_rel) == 0 : return; i++; }
+        }
+        dump(before[1] as byte*);
+    }
+    void la_forget = fn() { let k := 0; while k < 64 { let old := atomic! swap(la_kept() + k, 0 as ulong, .acquire); if old != 0 { let before := .(old - 16) as ulong*; dump(before[1] as byte*); } k++; } }
+}
+constexpr(runa: arch ~= x86_64) {
+    byte* la_take = fn(ulong bytes) { la_place(bytes) }
+    void la_give = fn(byte* at) { if at != nullptr as byte* { let before := .(at as ulong - 16) as ulong*; dump(before[1] as byte*); } }
+    void la_forget = fn() {}
+}
+-- `{ :: }` only makes the room: what has to start at zero passes by here
+void la_clear = fn(ulong* at, ulong count) { let i := 0 as ulong; while i < count { at[i] = 0 as ulong; i++; } }
+ulong la_least = fn(ulong a, ulong b) { if a < b : return a; return b; }
+
+-- Some axes as only one: its size, its step, and if they can be
+|ulong, ulong, bool| la_joined = fn(ulong* sizes, ulong* steps, ulong from, ulong to) {
+    let size := 1 as ulong; let step := 1 as ulong; let i := to; let first := true;
+    while i > from {
+        i -= 1;
+        if sizes[i] != 1 { if first { step = steps[i]; first = false; } else { if steps[i] != step * size : return size, step, false; } size = size * sizes[i]; }
+    }
+    return size, step, true;
+}
+-- Goes on to the next place, in the axes before `inside`: false at the end. `where` counts, and `a` and `b` are how far each one is.
+bool la_next = fn(ulong* where, ulong inside, ulong* sizes, ulong* sa, ulong* sb, ulong* a, ulong* b) {
+    let i := inside;
+    while i > 0 {
+        i -= 1; where[i] = where[i] + 1; a.* += sa[i]; b.* += sb[i];
+        if where[i] < sizes[i] : return true;
+        a.* -= sa[i] * sizes[i]; b.* -= sb[i] * sizes[i]; where[i] = 0 as ulong;
+    }
+    return false;
+}
+-- Where a letter is in some of them, or `n`
+ulong la_letter = fn(c_strz text, ulong n, byte what) { let i := 0 as ulong; while i < n && text[i] != what { i++; } return i; }
+void la_letters = fn(c_strz text, ulong n) { let i := 0 as ulong; while i < n { la_need(la_letter(text, n, text[i]) == i, "einsum: a letter goes only once in each tensor"); i++; } }
+
+-- One number of each vector
+@define LA_EACH(VEC, NAME, T, VALUE) {
+    VEC NAME = fn(self, VEC other) {
+        let o := &other; let n := self->1.*; la_need(n == o->1.*, "vec: the two aren't of the same size");
+        let own := .(la_take(n * .(@sizeof(T) as ulong))) as T*; let a := self->0.*; let b := o->0.*; let i := 0 as ulong;
+        while i < n { own[i] = VALUE; i++; }
+        return own, n;
+    }
+}
+
+@define LA_EACH_TENSOR(TENSOR, NAME, T, KIND, VALUE) {
+    TENSOR NAME = fn(self, TENSOR other) {
+        let steps := .[ulong; 16] { :: }; let sa := &steps as ulong*; let sb := sa + 8; let o := &other;
+        let out := la_broadcast_ ## KIND(self, o, sa, sb); let r := &out; let sizes := la_sizes_ ## KIND(r); let inside := r->1.*; let n := 1 as ulong;
+        if out.count() == 0 : return out;
+        -- the last axes together, while they are in order in the two, or repeated in one
+        let da := 1 as ulong; let db := 1 as ulong;
+        if inside > 0 { inside -= 1; n = sizes[inside]; da = sa[inside]; db = sb[inside]; }
+        while inside > 0 && sa[inside - 1] == da * n && sb[inside - 1] == db * n { inside -= 1; n = n * sizes[inside]; }
+        let where := .[ulong; 8] { 0, 0, 0, 0, 0, 0, 0, 0 }; let p := 0 as ulong; let q := 0 as ulong; let to := r->0.*; let going := true;
+        while going {
+            let a := self->0.* + p; let b := o->0.* + q; let i := 0 as ulong;
+            if da == 1 && db == 1 { while i < n { let x := a[i]; let y := b[i]; to[i] = VALUE; i++; } }
+            else if da == 1 && db == 0 { let y := b.*; while i < n { let x := a[i]; to[i] = VALUE; i++; } }
+            else if da == 0 && db == 1 { let x := a.*; while i < n { let y := b[i]; to[i] = VALUE; i++; } }
+            else { while i < n { let x := a[i * da]; let y := b[i * db]; to[i] = VALUE; i++; } }
+            to = to + n; going = la_next(&where as ulong*, inside, sizes, sa, sb, &p, &q);
+        }
+        return out;
+    }
+}
+@define LA_EACH_MAT(MAT, NAME, T, VALUE) {
+    MAT NAME = fn(self, MAT other) {
+        let o := &other; let m := self->1.*; let n := self->2.*; la_need(m == o->1.* && n == o->2.*, "mat: the two aren't of the same size");
+        let own := .(la_take(m * n * .(@sizeof(T) as ulong))) as T*; let i := 0 as ulong;
+        while i < m { let a := self->0.* + i * self->3.*; let b := o->0.* + i * o->3.*; let to := own + i * n; let j := 0 as ulong; while j < n { to[j] = VALUE; j++; } i++; }
+        return own, m, n, n;
+    }
+}
+
+@for |t, T, wide, vec, mat, lufac, tensor| in (|d, float64, 8, vec, mat, lufac, tensor|, |s, float32, 16, vecf, matf, lufacf, tensorf|) {
+
+$T* la_room_$t = fn(ulong count) { la_take(count * .(@sizeof($T) as ulong)) as $T* }          -- with anything in it
+$T* la_new_$t = fn(ulong count) { let own := la_take(count * .(@sizeof($T) as ulong)); mem_fill(own, 0 as byte, count * .(@sizeof($T) as ulong)); own as $T* }
+$T la_abs_$t = fn($T v) { if v < 0.0 as $T : return 0.0 as $T - v; return v; }
+$T la_sqrt_$t = fn($T v) { la_root(v as float64) as $T }
+
+-- ---------------------------------------------------------------------------------------- the product
+-- C += alpha * A * B, for m x n numbers and k in the middle. The item (i, p) of A is a[i * la + p * na], so a transposed one is
+-- only the two steps changed; the same in B. The lines of C are `lc` apart.
+
+-- For the processors without FMA, and what is too thin: four lines of B at a time over each line of C
+void la_product_plain_$t = fn(ulong m, ulong n, ulong k, $T alpha, $T* a, ulong la, ulong na, $T* b, ulong lb, $T* c, ulong lc) {
+    let from := 0 as ulong;
+    while from < k {
+        let end := la_least(from + 64, k);                              -- some lines of B, that stay in the cache
+        let i := 0 as ulong;
+        while i < m {
+            let p := from; let to := c + i * lc; let mine := a + i * la;
+            while p + 4 <= end {
+                let four := .[$T; 4] { alpha * mine[p * na], alpha * mine[.(p + 1) * na], alpha * mine[.(p + 2) * na], alpha * mine[.(p + 3) * na] };
+                la_axpy4_$t(to, b + p * lb, lb, &four as $T*, n);
+                p += 4;
+            }
+            while p < end { la_axpy_$t(to, b + p * lb, alpha * mine[p * na], n); p++; }
+            i++;
+        }
+        from = end;
+    }
+}
+
+-- `h` lines of A (up to 6), one item of each at a time, with zeros in the ones that are missing
+void la_pack_a_$t = fn($T* to, $T* a, ulong la, ulong na, ulong h, ulong k) {
+    let p := 0 as ulong; let at := to;
+    if h == 6 {
+        let b := a + la; let c := b + la; let d := c + la; let e := d + la; let f := e + la; let q := 0 as ulong;
+        while p < k { at[0] = a[q]; at[1] = b[q]; at[2] = c[q]; at[3] = d[q]; at[4] = e[q]; at[5] = f[q]; at = at + 6; q += na; p++; }
+        return;
+    }
+    while p < k {
+        let i := 0 as ulong;
+        while i < h { at[i] = a[i * la + p * na]; i++; }
+        while i < 6 { at[i] = 0.0 as $T; i++; }
+        at = at + 6; p++;
+    }
+}
+-- `w` columns of B (up to $wide)
+void la_pack_b_$t = fn($T* to, $T* b, ulong lb, ulong nb, ulong w, ulong k) {
+    let p := 0 as ulong; let at := to;
+    if nb == 1 && w == $wide {
+        let bytes := .(@sizeof($T) as ulong) * $wide;
+        while p < k { mem_copy(at as byte*, .(b + p * lb) as byte*, bytes); at = at + $wide; p++; }
+        return;
+    }
+    while p < k {
+        let j := 0 as ulong; let from := b + p * lb;
+        while j < w { at[j] = from[j * nb]; j++; }
+        while j < $wide { at[j] = 0.0 as $T; j++; }
+        at = at + $wide; p++;
+    }
+}
+
+constexpr(runa: arch == x86_64) {
+    -- A piece at the border: made aside, and only the part that exists is added
+    void la_border_$t = fn($T* a, ulong la, ulong na, $T* b, ulong nb, ulong k, $T* alpha, $T* c, ulong lc, ulong h, ulong w) {
+        let aside := .[$T; 96] { :: }; let part := &aside as $T*; let z := 0 as ulong; while z < 6 * $wide { part[z] = 0.0 as $T; z++; }
+        la_fma_kernel_$t(a, la, na, b, nb, k, alpha, part, $wide as ulong);
+        let i := 0 as ulong;
+        while i < h { let j := 0 as ulong; let to := c + i * lc; let from := part + i * $wide; while j < w { to[j] = to[j] + from[j]; j++; } i++; }
+    }
+    -- Up to 64 in the middle, and the lines of B in order: nothing is copied but the borders
+    void la_product_small_$t = fn(ulong m, ulong n, ulong k, $T* alpha, $T* a, ulong la, ulong na, $T* b, ulong lb, $T* c, ulong lc) {
+        let room_a := .[$T; 384] { :: }; let room_b := .[$T; 1024] { :: };
+        let last_a := &room_a as $T*; let last_b := &room_b as $T*;
+        let rest := m % 6; let whole := m - rest;
+        if rest != 0 { la_pack_a_$t(last_a, a + whole * la, la, na, rest, k); }
+        let j := 0 as ulong;
+        while j < n {
+            let w := la_least(n - j, $wide as ulong); let from := b + j; let next := lb;
+            if w < $wide { la_pack_b_$t(last_b, from, lb, 1 as ulong, w, k); from = last_b; next = $wide as ulong; }
+            let i := 0 as ulong;
+            while i < whole {
+                if w == $wide { la_fma_kernel_$t(a + i * la, la, na, from, next, k, alpha, c + i * lc + j, lc); }
+                else { la_border_$t(a + i * la, la, na, from, next, k, alpha, c + i * lc + j, lc, 6 as ulong, w); }
+                i += 6;
+            }
+            if rest != 0 { la_border_$t(last_a, 1 as ulong, 6 as ulong, from, next, k, alpha, c + whole * lc + j, lc, rest, w); }
+            j += $wide;
+        }
+    }
+    -- B in panels that fit in the L3, A in blocks that fit in the L2, and one strip of B in the L1
+    void la_product_big_$t = fn(ulong m, ulong n, ulong k, $T* alpha, $T* a, ulong la, ulong na, $T* b, ulong lb, ulong nb, $T* c, ulong lc) {
+        let KC := 256 as ulong; let MC := .(16 as ulong) * $wide * 3 / 4; let NC := 2048 as ulong;
+        let deep := la_least(k, KC); let tall := .(la_least(m, MC) + 5) / 6 * 6; let long := .(la_least(n, NC) + $wide - 1) / $wide * $wide;
+        let pa := la_room_$t(deep * tall + deep * long + 64); let pb := pa + .(deep * tall + 15) / 16 * 16;
+        let jc := 0 as ulong;
+        while jc < n {
+            let nc := la_least(n - jc, NC); let pc := 0 as ulong;
+            while pc < k {
+                let kc := la_least(k - pc, KC); let j := 0 as ulong;
+                while j < nc { la_pack_b_$t(pb + j * kc, b + pc * lb + .(jc + j) * nb, lb, nb, la_least(nc - j, $wide as ulong), kc); j += $wide; }
+                let ic := 0 as ulong;
+                while ic < m {
+                    let mc := la_least(m - ic, MC); let i := 0 as ulong;
+                    while i < mc { la_pack_a_$t(pa + i * kc, a + .(ic + i) * la + pc * na, la, na, la_least(mc - i, 6 as ulong), kc); i += 6; }
+                    j = 0 as ulong;
+                    while j < nc {
+                        let w := la_least(nc - j, $wide as ulong); let strip := pb + j * kc;
+                        i = 0 as ulong;
+                        while i < mc {
+                            let h := la_least(mc - i, 6 as ulong); let to := c + .(ic + i) * lc + jc + j;
+                            if h == 6 && w == $wide { la_fma_kernel_$t(pa + i * kc, 1 as ulong, 6 as ulong, strip, $wide as ulong, kc, alpha, to, lc); }
+                            else { la_border_$t(pa + i * kc, 1 as ulong, 6 as ulong, strip, $wide as ulong, kc, alpha, to, lc, h, w); }
+                            i += 6;
+                        }
+                        j += $wide;
+                    }
+                    ic += MC;
+                }
+                pc += KC;
+            }
+            jc += NC;
+        }
+        la_give(pa as byte*);
+    }
+}
+
+void la_product_$t = fn(ulong m, ulong n, ulong k, $T alpha, $T* a, ulong la, ulong na, $T* b, ulong lb, ulong nb, $T* c, ulong lc) {
+    if m == 0 || n == 0 || k == 0 : return;
+    constexpr(runa: arch == x86_64) {
+        if la_fast() && .(n > 2 || k > 2 && m > 2) {
+            let times := alpha;
+            if nb == 1 && k <= 64 && n <= 256 && .(na == 1 || m <= 64) { la_product_small_$t(m, n, k, &times, a, la, na, b, lb, c, lc); }
+            else { la_product_big_$t(m, n, k, &times, a, la, na, b, lb, nb, c, lc); }
+            return;
+        }
+    }
+    if nb == 1 { la_product_plain_$t(m, n, k, alpha, a, la, na, b, lb, c, lc); return; }
+    -- by lines: B is turned first
+    let turned := la_room_$t(k * n); let p := 0 as ulong;
+    while p < k { let j := 0 as ulong; let to := turned + p * n; let from := b + p * lb; while j < n { to[j] = from[j * nb]; j++; } p++; }
+    la_product_plain_$t(m, n, k, alpha, a, la, na, turned, n, c, lc);
+    la_give(turned as byte*);
+}
+
+-- The same with its arguments in a list of 12 words, and alpha (1 or -1) as the first: `parallel_linalg` puts its own in the place
+-- of this one, and with it in all that is made of products.
+void la_product_job_$t = fn(ulong* job) {
+    let alpha := 1.0 as $T; if job[0] != 0 { alpha = -1.0 as $T; }
+    la_product_$t(job[1], job[2], job[3], alpha, job[4] as $T*, job[5], job[6], job[7] as $T*, job[8], job[9], job[10] as $T*, job[11]);
+}
+-- C -= A * B, or += when `add`
+void la_change_$t = fn(fn_ref how, bool add, ulong m, ulong n, ulong k, $T* a, ulong la, ulong na, $T* b, ulong lb, ulong nb, $T* c, ulong lc) {
+    if m == 0 || n == 0 || k == 0 : return;
+    let job := .[ulong; 12] { 1 as ulong, m, n, k, a as ulong, la, na, b as ulong, lb, nb, c as ulong, lc };
+    if add { job[0] = 0 as ulong; }
+    fn how(&job as ulong*);
+}
+
+-- ------------------------------------------------------------------------------------ lines of numbers
+
+void la_scale_$t = fn($T* x, $T k, ulong n) { let i := 0 as ulong; while i < n { x[i] = x[i] * k; i++; } }
+void la_swap_$t = fn($T* x, $T* y, ulong n) { let i := 0 as ulong; while i < n { let v := x[i]; x[i] = y[i]; y[i] = v; i++; } }
+$T la_sum_$t = fn($T* x, ulong n) {
+    let p := 0.0 as $T; let q := p; let r := p; let s := p; let i := 0 as ulong;
+    while i + 4 <= n { p = p + x[i]; q = q + x[i + 1]; r = r + x[i + 2]; s = s + x[i + 3]; i += 4; }
+    while i < n { p = p + x[i]; i++; }
+    return .(p + q) + .(r + s);
+}
+$T la_max_abs_$t = fn($T* x, ulong n) { let most := 0.0 as $T; let i := 0 as ulong; while i < n { let v := la_abs_$t(x[i]); if v > most || v != v { most = v; } i++; } return most; }
+-- The length. A sum of squares that is too big or too small is made again, with the numbers divided by the biggest one.
+$T la_norm_$t = fn($T* x, ulong n) {
+    let s := la_dot_$t(x, x, n);
+    if s > LA_LITTLE as $T && s < LA_HUGE as $T : return la_sqrt_$t(s);
+    let most := la_max_abs_$t(x, n);
+    if most == 0.0 as $T || most != most || most - most != 0.0 as $T : return most;
+    s = 0.0 as $T; let i := 0 as ulong;
+    while i < n { let v := x[i] / most; s = s + v * v; i++; }
+    return most * la_sqrt_$t(s);
+}
+-- y += A * x, for m lines of n
+void la_times_vec_$t = fn($T* y, $T* a, ulong la, $T* x, ulong m, ulong n) {
+    let i := 0 as ulong; let four := .[$T; 4] { 0.0 as $T, 0.0 as $T, 0.0 as $T, 0.0 as $T }; let f := &four as $T*;
+    while i + 4 <= m { la_dot4_$t(a + i * la, la, x, n, f); y[i] = y[i] + f[0]; y[i + 1] = y[i + 1] + f[1]; y[i + 2] = y[i + 2] + f[2]; y[i + 3] = y[i + 3] + f[3]; i += 4; }
+    while i < m { y[i] = y[i] + la_dot_$t(a + i * la, x, n); i++; }
+}
+-- y += x * A, for m lines of n
+void la_vec_times_$t = fn($T* y, $T* a, ulong la, $T* x, ulong m, ulong n) {
+    let i := 0 as ulong;
+    while i + 4 <= m { la_axpy4_$t(y, a + i * la, la, x + i, n); i += 4; }
+    while i < m { la_axpy_$t(y, a + i * la, x[i], n); i++; }
+}
+
+-- -------------------------------------------------------------------------------------------- vectors
+
+using $vec = |$T*, ulong|;                      -- the items, and how many
+
+extend $vec {
+    $vec init = fn(ulong n) { let own := la_new_$t(n); return own, n; }                   -- with zeros
+    $vec from = fn($T* items, ulong n) { let own := la_room_$t(n); mem_copy(own as byte*, items as byte*, n * .(@sizeof($T) as ulong)); return own, n; }
+    $vec over_items = fn($T* items, ulong n) { return items, n; }                           -- a view of what is yours
+    $vec filled = fn(ulong n, $T v) { let own := la_room_$t(n); let i := 0 as ulong; while i < n { own[i] = v; i++; } return own, n; }
+    $vec range = fn($T first, $T step, ulong n) { let own := la_room_$t(n); let i := 0 as ulong; while i < n { own[i] = first + step * .(i as int as $T); i++; } return own, n; }
+    void deinit = fn(self) { la_give(self->0.* as byte*); self->0.* = nullptr as $T*; self->1.* = 0 as ulong; }
+    $vec copy = fn(self) { $vec.from(self->0.*, self->1.*) }
+    $T* items = fn(self) { self->0.* }
+    ulong size = fn(self) { self->1.* }
+    $T at = fn(self, ulong i) { let c := self->0.*; c[i] }
+    void set = fn(self, ulong i, $T v) { let c := self->0.*; c[i] = v; }
+    $vec slice = fn(self, ulong from, ulong to) { la_need(from <= to && to <= self->1.*, "vec.slice: out of the vector"); return self->0.* + from, to - from; }
+
+    LA_EACH($vec, add, $T, a[i] + b[i])
+    LA_EACH($vec, sub, $T, a[i] - b[i])
+    LA_EACH($vec, times, $T, a[i] * b[i])
+    LA_EACH($vec, over, $T, a[i] / b[i])
+    $vec scaled = fn(self, $T k) { let n := self->1.*; let own := la_room_$t(n); let a := self->0.*; let i := 0 as ulong; while i < n { own[i] = a[i] * k; i++; } return own, n; }
+    void scale = fn(self, $T k) { la_scale_$t(self->0.*, k, self->1.*); }
+    void add_scaled = fn(self, $vec other, $T k) { let o := &other; la_need(self->1.* == o->1.*, "vec.add_scaled: the two aren't of the same size"); la_axpy_$t(self->0.*, o->0.*, k, self->1.*); }
+
+    $T dot = fn(self, $vec other) { let o := &other; la_need(self->1.* == o->1.*, "vec.dot: the two aren't of the same size"); return la_dot_$t(self->0.*, o->0.*, self->1.*); }
+    $T norm = fn(self) { la_norm_$t(self->0.*, self->1.*) }
+    $T norm_1 = fn(self) { let s := 0.0 as $T; let c := self->0.*; let i := 0 as ulong; while i < self->1.* { s = s + la_abs_$t(c[i]); i++; } return s; }
+    $T max_abs = fn(self) { la_max_abs_$t(self->0.*, self->1.*) }
+    $T sum = fn(self) { la_sum_$t(self->0.*, self->1.*) }
+    $T mean = fn(self) { la_sum_$t(self->0.*, self->1.*) / .(self->1.* as int as $T) }
+    ulong index_of_max = fn(self) { let c := self->0.*; let best := 0 as ulong; let i := 1 as ulong; while i < self->1.* { if c[i] > c[best] { best = i; } i++; } return best; }
+    ulong index_of_min = fn(self) { let c := self->0.*; let best := 0 as ulong; let i := 1 as ulong; while i < self->1.* { if c[i] < c[best] { best = i; } i++; } return best; }
+    $T max = fn(self) { let c := self->0.*; c[self.*.index_of_max()] }
+    $T min = fn(self) { let c := self->0.*; c[self.*.index_of_min()] }
+    $vec normalized = fn(self) { let n := la_norm_$t(self->0.*, self->1.*); if n == 0.0 as $T { n = 1.0 as $T; } let out := self.*.copy(); let c := .(&out)->0.*; let i := 0 as ulong; while i < self->1.* { c[i] = c[i] / n; i++; } return out; }
+    $T distance = fn(self, $vec other) { let d := self.*.sub(other); let n := d.norm(); d.deinit(); return n; }
+    $T cosine = fn(self, $vec other) { let o := &other; let l := self.*.norm() * o.*.norm(); if l == 0.0 as $T : return l; return self.*.dot(other) / l; }
+    $vec cross = fn(self, $vec other) {
+        let o := &other; la_need(self->1.* == 3 && o->1.* == 3, "vec.cross: it's for vectors of 3");
+        let a := self->0.*; let b := o->0.*; let own := la_new_$t(3 as ulong);
+        own[0] = a[1] * b[2] - a[2] * b[1]; own[1] = a[2] * b[0] - a[0] * b[2]; own[2] = a[0] * b[1] - a[1] * b[0];
+        return own, 3 as ulong;
+    }
+    bool near = fn(self, $vec other, $T far) {
+        let o := &other; if self->1.* != o->1.* : return false;
+        let a := self->0.*; let b := o->0.*; let i := 0 as ulong;
+        while i < self->1.* { if !.(la_abs_$t(a[i] - b[i]) <= far) : return false; i++; }
+        return true;
+    }
+}
+
+-- ------------------------------------------------------------------------------------- triangular systems
+-- L * X = B and U * X = B, for the w columns of B, that become X. The item (i, j) of the triangle is t[i * lt + j * nt], so
+-- the same two do the transposed ones. `unit`: its diagonal is 1, and isn't read.
+
+void la_lower_$t = fn(fn_ref how, ulong n, ulong w, $T* t, ulong lt, ulong nt, bool unit, $T* b, ulong lb) {
+    if n <= 32 {
+        let i := 0 as ulong;
+        while i < n {
+            let to := b + i * lb; let p := 0 as ulong;
+            while p < i { la_axpy_$t(to, b + p * lb, 0.0 as $T - t[i * lt + p * nt], w); p++; }
+            if !unit { let d := t[i * lt + i * nt]; let j := 0 as ulong; while j < w { to[j] = to[j] / d; j++; } }
+            i++;
+        }
+        return;
+    }
+    let half := n / 64 * 32; if half == 0 { half = 32 as ulong; }
+    la_lower_$t(how, half, w, t, lt, nt, unit, b, lb);
+    la_change_$t(how, false, n - half, w, half, t + half * lt, lt, nt, b, lb, 1 as ulong, b + half * lb, lb);
+    la_lower_$t(how, n - half, w, t + half * lt + half * nt, lt, nt, unit, b + half * lb, lb);
+}
+void la_upper_$t = fn(fn_ref how, ulong n, ulong w, $T* t, ulong lt, ulong nt, $T* b, ulong lb) {
+    if n <= 32 {
+        let i := n;
+        while i > 0 {
+            i -= 1;
+            let to := b + i * lb; let p := i + 1;
+            while p < n { la_axpy_$t(to, b + p * lb, 0.0 as $T - t[i * lt + p * nt], w); p++; }
+            let d := t[i * lt + i * nt]; let j := 0 as ulong; while j < w { to[j] = to[j] / d; j++; }
+        }
+        return;
+    }
+    let half := n / 64 * 32; if half == 0 { half = 32 as ulong; }
+    la_upper_$t(how, n - half, w, t + half * lt + half * nt, lt, nt, b + half * lb, lb);
+    la_change_$t(how, false, half, w, n - half, t + half * nt, lt, nt, b + half * lb, lb, 1 as ulong, b, lb);
+    la_upper_$t(how, half, w, t, lt, nt, b, lb);
+}
+-- The two for one vector, with the lines of the triangle in order
+void la_lower_vec_$t = fn(ulong n, $T* t, ulong lt, bool unit, $T* b) {
+    let i := 0 as ulong;
+    while i < n { let v := b[i] - la_dot_$t(t + i * lt, b, i); if !unit { v = v / t[i * lt + i]; } b[i] = v; i++; }
+}
+void la_upper_vec_$t = fn(ulong n, $T* t, ulong lt, $T* b) {
+    let i := n;
+    while i > 0 { i -= 1; b[i] = .(b[i] - la_dot_$t(t + i * lt + i + 1, b + i + 1, n - i - 1)) / t[i * lt + i]; }
+}
+-- L transposed * x = b
+void la_lower_turned_vec_$t = fn(ulong n, $T* t, ulong lt, $T* b) {
+    let i := n;
+    while i > 0 { i -= 1; b[i] = b[i] / t[i * lt + i]; la_axpy_$t(b, t + i * lt, 0.0 as $T - b[i], i); }
+}
+
+-- ------------------------------------------------------------------------------------------------- LU
+-- By halves of the columns (Toledo): the biggest pivot of each column, and almost all of the work in products.
+
+void la_swap_lines_$t = fn($T* a, ulong la, ulong w, ulong* pivots, ulong from, ulong to) {
+    let i := from; while i < to { if pivots[i] != i { la_swap_$t(a + i * la, a + pivots[i] * la, w); } i++; }
+}
+-- m lines and n columns, m >= n. False if a pivot is zero: the rest is made anyway.
+bool la_lu_$t = fn(fn_ref how, ulong m, ulong n, $T* a, ulong la, ulong* pivots) {
+    if n <= 8 {
+        -- each column in a line of its own: they are read in order
+        let c := la_room_$t(n * m); let good := true; let k := 0 as ulong; let i := 0 as ulong; let j := 0 as ulong;
+        while i < m { let mine := a + i * la; j = 0 as ulong; while j < n { c[j * m + i] = mine[j]; j++; } i++; }
+        while k < n {
+            let x := c + k * m; let best := k; let most := la_abs_$t(x[k]); i = k + 1;
+            while i < m { let v := la_abs_$t(x[i]); if v > most { most = v; best = i; } i++; }
+            pivots[k] = best;
+            if best != k { j = 0 as ulong; while j < n { let y := c + j * m; let v := y[k]; y[k] = y[best]; y[best] = v; j++; } }
+            let d := x[k];
+            if d == 0.0 as $T || d != d { good = false; }
+            else {
+                i = k + 1; while i < m { x[i] = x[i] / d; i++; }
+                j = k + 1; while j < n { let y := c + j * m; la_axpy_$t(y + k + 1, x + k + 1, 0.0 as $T - y[k], m - k - 1); j++; }
+            }
+            k++;
+        }
+        i = 0 as ulong; while i < m { let mine := a + i * la; j = 0 as ulong; while j < n { mine[j] = c[j * m + i]; j++; } i++; }
+        la_give(c as byte*);
+        return good;
+    }
+    let left := n / 16 * 8; if left == 0 { left = 8 as ulong; } let right := n - left;
+    let good := la_lu_$t(how, m, left, a, la, pivots);
+    la_swap_lines_$t(a + left, la, right, pivots, 0 as ulong, left);
+    la_lower_$t(how, left, right, a, la, 1 as ulong, true, a + left, la);
+    la_change_$t(how, false, m - left, right, left, a + left * la, la, 1 as ulong, a + left, la, 1 as ulong, a + left * la + left, la);
+    let also := la_lu_$t(how, m - left, right, a + left * la + left, la, pivots + left);
+    let i := left; while i < n { pivots[i] = pivots[i] + left; i++; }
+    la_swap_lines_$t(a, la, left, pivots, left, n);
+    return good && also;
+}
+
+-- ------------------------------------------------------------------------------------------- Cholesky
+
+-- B becomes B * (L transposed)^-1, for m lines of n
+void la_right_lower_$t = fn(fn_ref how, ulong m, ulong n, $T* l, ulong ll, $T* b, ulong lb) {
+    if n <= 16 {
+        let i := 0 as ulong;
+        while i < m { la_lower_vec_$t(n, l, ll, false, b + i * lb); i++; }
+        return;
+    }
+    let half := n / 32 * 16; if half == 0 { half = 16 as ulong; }
+    la_right_lower_$t(how, m, half, l, ll, b, lb);
+    la_change_$t(how, false, m, n - half, half, b, lb, 1 as ulong, l + half * ll, 1 as ulong, ll, b + half, lb);
+    la_right_lower_$t(how, m, n - half, l + half * ll + half, ll, b + half, lb);
+}
+-- C -= A * A transposed, only the lower part (and some of the other, near the diagonal)
+void la_square_$t = fn(fn_ref how, ulong n, ulong k, $T* a, ulong la, $T* c, ulong lc) {
+    if n <= 48 { la_change_$t(how, false, n, n, k, a, la, 1 as ulong, a, 1 as ulong, la, c, lc); return; }
+    let half := n / 2 / 6 * 6;
+    la_square_$t(how, half, k, a, la, c, lc);
+    la_change_$t(how, false, n - half, half, k, a + half * la, la, 1 as ulong, a, 1 as ulong, la, c + half * lc, lc);
+    la_square_$t(how, n - half, k, a + half * la, la, c + half * lc + half, lc);
+}
+bool la_cholesky_$t = fn(fn_ref how, ulong n, $T* a, ulong la) {
+    if n <= 24 {
+        let i := 0 as ulong;
+        while i < n {
+            let mine := a + i * la; let j := 0 as ulong;
+            while j < i { let other := a + j * la; mine[j] = .(mine[j] - la_dot_$t(mine, other, j)) / other[j]; j++; }
+            let d := mine[i] - la_dot_$t(mine, mine, i);
+            if !.(d > 0.0 as $T) : return false;
+            mine[i] = la_sqrt_$t(d);
+            i++;
+        }
+        return true;
+    }
+    let half := n / 48 * 24; if half == 0 { half = 24 as ulong; }
+    if !la_cholesky_$t(how, half, a, la) : return false;
+    la_right_lower_$t(how, n - half, half, a, la, a + half * la, la);
+    la_square_$t(how, n - half, half, a + half * la, la, a + half * la + half, la);
+    return la_cholesky_$t(how, n - half, a + half * la + half, la);
+}
+
+-- ------------------------------------------------------------------------------------------------- QR
+-- Reflections in blocks (Elmroth and Gustavson): Q = I - V * T * V transposed. V has its ones and zeros written, so the
+-- products take it as it is. `a` gets R in its upper part. T has zeros below its diagonal.
+
+void la_qr_$t = fn(fn_ref how, ulong m, ulong n, $T* a, ulong la, $T* v, ulong lv, $T* t, ulong lt) {
+    if n <= 8 {
+        -- each column in a line of its own, and its reflection in the place of what it cleans
+        let c := la_room_$t(n * m); let top := .[$T; 8] { :: }; let taus := .[$T; 8] { :: }; let k := 0 as ulong; let i := 0 as ulong; let j := 0 as ulong; let zero := 0.0 as $T;
+        while i < m { let mine := a + i * la; j = 0 as ulong; while j < n { c[j * m + i] = mine[j]; j++; } i++; }
+        while k < n {
+            let x := c + k * m + k; let rest := m - k; let size := la_norm_$t(x, rest); let tau := zero; top[k] = zero;
+            if size != zero {
+                if x[0] > zero { size = zero - size; }
+                let u := x[0] - size; tau = .(size - x[0]) / size; top[k] = size;
+                i = 1 as ulong; while i < rest { x[i] = x[i] / u; i++; }
+            }
+            x[0] = 1.0 as $T; taus[k] = tau;
+            j = k + 1; while j < n { let y := c + j * m + k; la_axpy_$t(y, x, zero - tau * la_dot_$t(x, y, rest), rest); j++; }
+            k++;
+        }
+        -- T, a column at a time: - tau * T * (V transposed * v)
+        k = 0 as ulong;
+        while k < n {
+            let with := .[$T; 8] { :: }; let tau := taus[k]; let x := c + k * m + k;
+            j = 0 as ulong; while j < k { with[j] = la_dot_$t(c + j * m + k, x, m - k); j++; }
+            i = 0 as ulong;
+            while i < n { let s := zero; if i < k { j = i; while j < k { s = s - t[i * lt + j] * with[j]; j++; } s = s * tau; } if i == k { s = tau; } t[i * lt + k] = s; i++; }
+            k++;
+        }
+        i = 0 as ulong;
+        while i < m {
+            let mine := a + i * la; let its := v + i * lv; j = 0 as ulong;
+            while j < n { let x := c[j * m + i]; if i < j { mine[j] = x; its[j] = zero; } else { its[j] = x; mine[j] = zero; if i == j { mine[j] = top[j]; } } j++; }
+            i++;
+        }
+        la_give(c as byte*);
+        return;
+    }
+    let left := n / 16 * 8; if left == 0 { left = 8 as ulong; } let right := n - left;
+    la_qr_$t(how, m, left, a, la, v, lv, t, lt);
+    la_reflect_$t(how, m, right, left, v, lv, t, lt, true, a + left, la);
+    let i := 0 as ulong; while i < left { let j := left; while j < n { v[i * lv + j] = 0.0 as $T; j++; } i++; }
+    la_qr_$t(how, m - left, right, a + left * la + left, la, v + left * lv + left, lv, t + left * lt + left, lt);
+    -- the corner of T: - T1 * (V1 transposed * V2) * T2
+    let s := la_new_$t(left * right * 2); let u := s + left * right;
+    la_change_$t(how, true, left, right, m - left, v + left * lv, 1 as ulong, lv, v + left * lv + left, lv, 1 as ulong, s, right);
+    la_change_$t(how, true, left, right, left, t, lt, 1 as ulong, s, right, 1 as ulong, u, right);
+    i = 0 as ulong; while i < left { let j := 0 as ulong; while j < right { t[i * lt + left + j] = 0.0 as $T; j++; } i++; }
+    la_change_$t(how, false, left, right, right, u, right, 1 as ulong, t + left * lt + left, lt, 1 as ulong, t + left, lt);
+    la_give(s as byte*);
+}
+-- C = Q * C, or Q transposed * C (`turned`), for the m x w numbers of C and k reflections
+void la_reflect_$t = fn(fn_ref how, ulong m, ulong w, ulong k, $T* v, ulong lv, $T* t, ulong lt, bool turned, $T* c, ulong lc) {
+    if w == 0 || k == 0 : return;
+    let s := la_new_$t(k * w * 2); let u := s + k * w;
+    la_change_$t(how, true, k, w, m, v, 1 as ulong, lv, c, lc, 1 as ulong, s, w);
+    if turned { la_change_$t(how, true, k, w, k, t, 1 as ulong, lt, s, w, 1 as ulong, u, w); }
+    else { la_change_$t(how, true, k, w, k, t, lt, 1 as ulong, s, w, 1 as ulong, u, w); }
+    la_change_$t(how, false, m, w, k, v, lv, 1 as ulong, u, w, 1 as ulong, c, lc);
+    la_give(s as byte*);
+}
+
+-- All of it, in steps of 48 columns: only each step needs its T, that is in the lines of its columns (`t` is n x 48).
+void la_qr_steps_$t = fn(fn_ref how, ulong m, ulong n, $T* a, ulong la, ulong all, $T* v, ulong lv, $T* t) {
+    let k := 0 as ulong;
+    while k < n {
+        let w := la_least(n - k, 48 as ulong); let mine := a + k * la + k; let its := v + k * lv + k;
+        la_qr_$t(how, m - k, w, mine, la, its, lv, t + k * 48, 48 as ulong);
+        la_reflect_$t(how, m - k, all - k - w, w, its, lv, t + k * 48, 48 as ulong, true, mine + w, la);
+        k += w;
+    }
+}
+-- C = Q * C or, `turned`, Q transposed * C. `growing`: C starts as the identity, and what is still zero isn't looked at.
+void la_qr_apply_$t = fn(fn_ref how, ulong m, ulong n, $T* v, ulong lv, $T* t, bool turned, bool growing, $T* c, ulong lc, ulong w) {
+    let steps := .(n + 47) / 48; let i := 0 as ulong;
+    while i < steps {
+        let k := i * 48; if !turned { k = .(steps - 1 - i) * 48; }
+        let skip := 0 as ulong; if growing { skip = k; }
+        la_reflect_$t(how, m - k, w - skip, la_least(n - k, 48 as ulong), v + k * lv + k, lv, t + k * 48, 48 as ulong, turned, c + k * lc + skip, lc);
+        i++;
+    }
+}
+
+-- ------------------------------------------------------------------------------- eigenvalues, symmetric
+
+-- A becomes tridiagonal (`d` its diagonal, `e` the one beside it) by reflections: the k one is in the line k of `v`, with
+-- `taus[k]`. In steps of 32: A only changes at the end of each one, with a product, and until then what is missing in it is
+-- - V' * W - W' * V, with the lines of the step. A is all written, not only a half: its lines are in order in the memory.
+void la_tridiagonal_$t = fn(fn_ref how, ulong n, $T* a, ulong la, $T* d, $T* e, $T* v, $T* taus) {
+    let w := la_new_$t(32 * n); let spare := la_new_$t(n + 32); let some := spare + n; let one := 1.0 as $T; let zero := 0.0 as $T; let half := 0.5 as $T; let from := 0 as ulong; let i := 0 as ulong;
+    while from < n {
+        let end := la_least(from + 32, n); let k := from; let vs := v + from * n;
+        while k < end {
+            let j := k - from; let mine := v + k * n; let rest := n - k - 1; let x := mine + k + 1; let y := w + j * n;
+            -- the line k as it is now
+            mem_copy(.(spare + k) as byte*, .(a + k * la + k) as byte*, .(n - k) * .(@sizeof($T) as ulong));
+            i = 0 as ulong; while i < j { some[i] = zero - vs[i * n + k]; i++; } la_vec_times_$t(spare + k, w + k, n, some, j, n - k);
+            i = 0 as ulong; while i < j { some[i] = zero - w[i * n + k]; i++; } la_vec_times_$t(spare + k, vs + k, n, some, j, n - k);
+            d[k] = spare[k]; taus[k] = zero; e[k] = zero;
+            i = 0 as ulong; while i <= k { mine[i] = zero; y[i] = zero; i++; } while i < n { y[i] = zero; i++; }
+            if rest > 0 {
+                mem_copy(x as byte*, .(spare + k + 1) as byte*, rest * .(@sizeof($T) as ulong));
+                let size := la_norm_$t(x, rest);
+                if rest == 1 || size == zero { e[k] = x[0]; i = 0 as ulong; while i < rest { x[i] = zero; i++; } }
+                else {
+                    if x[0] > zero { size = zero - size; }
+                    let u := x[0] - size; let tau := .(size - x[0]) / size; i = 1 as ulong; while i < rest { x[i] = x[i] / u; i++; }
+                    x[0] = one; e[k] = size; taus[k] = tau;
+                    -- w = tau * A * x - (tau / 2 * w . x) * x
+                    let z := y + k + 1;
+                    la_times_vec_$t(z, a + .(k + 1) * la + k + 1, la, x, rest, rest);
+                    i = 0 as ulong; while i < j { some[i] = zero - la_dot_$t(w + i * n + k + 1, x, rest); i++; } la_vec_times_$t(z, vs + k + 1, n, some, j, rest);
+                    i = 0 as ulong; while i < j { some[i] = zero - la_dot_$t(vs + i * n + k + 1, x, rest); i++; } la_vec_times_$t(z, w + k + 1, n, some, j, rest);
+                    la_scale_$t(z, tau, rest);
+                    la_axpy_$t(z, x, zero - half * tau * la_dot_$t(z, x, rest), rest);
+                }
+            }
+            k++;
+        }
+        let left := n - end; let to := a + end * la + end;
+        la_change_$t(how, false, left, left, end - from, vs + end, 1 as ulong, n, w + end, n, 1 as ulong, to, la);
+        la_change_$t(how, false, left, left, end - from, w + end, 1 as ulong, n, vs + end, n, 1 as ulong, to, la);
+        from = end;
+    }
+    la_give(w as byte*); la_give(spare as byte*);
+}
+-- The rotations of some sweeps of QL, over the lines of `q`: a strip of columns at a time, that stays in the cache for all of
+-- them. Each sweep is in `list` (its first line, how many, and where its cosines and sines start).
+void la_waves_$t = fn($T* q, ulong lq, ulong w, ulong* list, ulong sweeps, $T* turns) {
+    let j := 0 as ulong; let strip := .(192 as ulong) / .(@sizeof($T) as ulong);
+    while j < w {
+        let some := la_least(w - j, strip); let k := 0 as ulong;
+        while k < sweeps { la_wave_$t(q + list[3 * k] * lq + j, lq, list[3 * k + 1], turns + 2 * list[3 * k + 2], some); k++; }
+        j += strip;
+    }
+}
+-- QL with implicit shifts: `d` gets the eigenvalues, and each line of `q` turns with them. False if it doesn't converge.
+bool la_ql_$t = fn(ulong n, $T* d, $T* e, $T* q, ulong lq, ulong w) {
+    let room := 40 * n + 64; let turns := la_room_$t(2 * room); let list := la_take(3 * 8 * 1024) as ulong*; let sweeps := 0 as ulong; let used := 0 as ulong; let good := true;
+    let l := 0 as ulong; let eps := LA_EPS_$t as $T; let two := 2.0 as $T; let one := 1.0 as $T; let zero := 0.0 as $T;
+    while l < n {
+        let tries := 0;
+        while true {
+            let m := l;
+            while m + 1 < n { let near := la_abs_$t(d[m]) + la_abs_$t(d[m + 1]); if la_abs_$t(e[m]) <= eps * near : break; m++; }
+            if m == l : break;
+            if tries == 60 { good = false; break; }
+            tries++;
+            let g := .(d[l + 1] - d[l]) / .(two * e[l]); let r := la_sqrt_$t(g * g + one); if r - r != zero { r = la_abs_$t(g); }
+            if g < zero { r = zero - r; }
+            g = d[m] - d[l] + e[l] / .(g + r);
+            if used + m > room || sweeps == 1024 { la_waves_$t(q, lq, w, list, sweeps, turns); sweeps = 0 as ulong; used = 0 as ulong; }
+            let s := one; let c := one; let p := zero; let i := m; let gone := false; let first := used;
+            while i > l {
+                i -= 1;
+                let f := s * e[i]; let b := c * e[i];
+                -- the length of (f, g), without a square that doesn't fit
+                if la_abs_$t(f) > la_abs_$t(g) { let x := g / f; r = la_abs_$t(f) * la_sqrt_$t(one + x * x); } else { if g == zero { r = zero; } else { let x := f / g; r = la_abs_$t(g) * la_sqrt_$t(one + x * x); } }
+                e[i + 1] = r;
+                if r == zero { d[i + 1] = d[i + 1] - p; e[m] = zero; gone = true; break; }
+                s = f / r; c = g / r;
+                g = d[i + 1] - p; r = .(d[i] - g) * s + two * c * b; p = s * r; d[i + 1] = g + p; g = c * r - b;
+                turns[2 * used] = c; turns[2 * used + 1] = s; used++;
+            }
+            if used > first { list[3 * sweeps] = m; list[3 * sweeps + 1] = used - first; list[3 * sweeps + 2] = first; sweeps++; }
+            if gone { continue; }
+            d[l] = d[l] - p; e[l] = g; e[m] = zero;
+        }
+        l++;
+    }
+    la_waves_$t(q, lq, w, list, sweeps, turns); la_give(turns as byte*); la_give(list as byte*);
+    return good;
+}
+-- Q (n x n, that starts as the identity) = H0 * H1 * ... of `la_tridiagonal`, in blocks from the last one
+void la_reflections_$t = fn(fn_ref how, ulong n, $T* v, $T* taus, $T* q) {
+    let left := 0 as ulong; if n > 1 { left = n - 1; }
+    let t := .[$T; 1024] { :: }; let table := &t as $T*; let turned := la_new_$t(n * 32);
+    while left > 0 {
+        let from := .(left - 1) / 32 * 32; let k := left - from; let i := 0 as ulong; let rows := n - from;
+        -- V with its reflections in columns, and T
+        while i < rows { let j := 0 as ulong; while j < k { turned[i * k + j] = v[.(from + j) * n + from + i]; if i < j + 1 { turned[i * k + j] = 0.0 as $T; } j++; } i++; }
+        i = 0 as ulong;
+        while i < k {
+            let tau := taus[from + i]; let j := 0 as ulong; let with := .[$T; 32] { :: }; let b := &with as $T*;
+            while j < i { b[j] = la_dot_$t(v + .(from + j) * n + from + i + 1, v + .(from + i) * n + from + i + 1, n - from - i - 1); j++; }
+            j = 0 as ulong;
+            while j < k { table[j * 32 + i] = 0.0 as $T; if j < i { let s := 0.0 as $T; let p := j; while p < i { s = s + table[j * 32 + p] * b[p]; p++; } table[j * 32 + i] = 0.0 as $T - tau * s; } j++; }
+            table[i * 32 + i] = tau; i++;
+        }
+        la_reflect_$t(how, rows, rows, k, turned, k, table, 32 as ulong, false, q + from * n + from, n);
+        left = from;
+    }
+    la_give(turned as byte*);
+}
+
+-- ------------------------------------------------------------------------------------------------ SVD
+-- One-sided Jacobi: turns pairs of lines of R until all of them are at right angles.
+
+bool la_jacobi_$t = fn(ulong n, $T* r, ulong lr, ulong w, $T* turns, ulong lt) {
+    let eps := LA_EPS_$t as $T; let two := 2.0 as $T; let one := 1.0 as $T; let zero := 0.0 as $T; let sizes := la_new_$t(n); let sweep := 0; let done := false; let small := zero;
+    let limit := eps * la_sqrt_$t(w as int as $T); if w < 4 { limit = two * eps; }          -- what the sum of w products can be wrong by
+    while sweep < 40 && !done {
+        done = true;
+        let i := 0 as ulong; small = zero;
+        while i < n { sizes[i] = la_dot_$t(r + i * lr, r + i * lr, w); if sizes[i] > small { small = sizes[i]; } i++; }
+        small = small * eps * eps * two * two;              -- lines that are only the errors of the others
+        let p := 0 as ulong;
+        while p + 1 < n {
+            let q := p + 1;
+            while q < n {
+                let a := sizes[p]; let b := sizes[q];
+                if a > small && b > small {
+                    let x := r + p * lr; let y := r + q * lr; let g := la_dot_$t(x, y, w);
+                    if la_abs_$t(g) > limit * la_sqrt_$t(a) * la_sqrt_$t(b) {
+                        done = false;
+                        let z := .(b - a) / .(two * g); let tan := one / .(la_abs_$t(z) + la_sqrt_$t(one + z * z)); if z < zero { tan = zero - tan; }
+                        let c := one / la_sqrt_$t(one + tan * tan); let s := c * tan;
+                        la_rotate_$t(x, y, c, zero - s, w);
+                        la_rotate_$t(turns + p * lt, turns + q * lt, c, zero - s, n);
+                        sizes[p] = a - tan * g; sizes[q] = b + tan * g;
+                        if sizes[p] < zero { sizes[p] = zero; }
+                    }
+                }
+                q++;
+            }
+            p++;
+        }
+        sweep++;
+    }
+    la_give(sizes as byte*);
+    return done;
+}
+
+-- -------------------------------------------------------------------------------------------- matrices
+
+using $mat = |$T*, ulong, ulong, ulong|;        -- the items, line by line, the lines, the columns, and from one line to the next
+using $lufac = |$mat, ulong*, bool|;            -- L and U in one, who went to the place of whom, and if there is one solution
+
+extend $mat {
+    $mat init = fn(ulong lines, ulong columns) { return la_new_$t(lines * columns), lines, columns, columns; }     -- with zeros
+    $mat from = fn($T* items, ulong lines, ulong columns) { let own := la_room_$t(lines * columns); mem_copy(own as byte*, items as byte*, lines * columns * .(@sizeof($T) as ulong)); return own, lines, columns, columns; }
+    $mat over_items = fn($T* items, ulong lines, ulong columns) { return items, lines, columns, columns; }          -- a view of what is yours
+    $mat filled = fn(ulong lines, ulong columns, $T v) { let out := $mat.init(lines, columns); let c := .(&out)->0.*; let i := 0 as ulong; while i < lines * columns { c[i] = v; i++; } return out; }
+    $mat identity = fn(ulong n) { let out := $mat.init(n, n); let c := .(&out)->0.*; let i := 0 as ulong; while i < n { c[i * n + i] = 1.0 as $T; i++; } return out; }
+    void deinit = fn(self) { la_give(self->0.* as byte*); self->0.* = nullptr as $T*; self->1.* = 0 as ulong; self->2.* = 0 as ulong; }
+    $mat copy = fn(self) {
+        let m := self->1.*; let n := self->2.*; let own := la_room_$t(m * n); let i := 0 as ulong;
+        while i < m { mem_copy(.(own + i * n) as byte*, .(self->0.* + i * self->3.*) as byte*, n * .(@sizeof($T) as ulong)); i++; }
+        return own, m, n, n;
+    }
+    $T* items = fn(self) { self->0.* }
+    ulong lines = fn(self) { self->1.* }
+    ulong columns = fn(self) { self->2.* }
+    ulong step = fn(self) { self->3.* }
+    $T at = fn(self, ulong line, ulong column) { let c := self->0.*; c[line * self->3.* + column] }
+    void set = fn(self, ulong line, ulong column, $T v) { let c := self->0.*; c[line * self->3.* + column] = v; }
+
+    $vec line = fn(self, ulong i) { la_need(i < self->1.*, "mat.line: out of the matrix"); return self->0.* + i * self->3.*, self->2.*; }              -- a view
+    $vec column = fn(self, ulong j) {                                                                                                               -- a copy
+        la_need(j < self->2.*, "mat.column: out of the matrix");
+        let m := self->1.*; let own := la_room_$t(m); let a := self->0.* + j; let i := 0 as ulong; while i < m { own[i] = a[i * self->3.*]; i++; } return own, m;
+    }
+    $vec diagonal = fn(self) { let n := la_least(self->1.*, self->2.*); let own := la_new_$t(n); let i := 0 as ulong; while i < n { own[i] = self.*.at(i, i); i++; } return own, n; }
+    $mat block = fn(self, ulong line, ulong column, ulong lines, ulong columns) {                                                                    -- a view
+        la_need(line + lines <= self->1.* && column + columns <= self->2.*, "mat.block: out of the matrix");
+        return self->0.* + line * self->3.* + column, lines, columns, self->3.*;
+    }
+    -- In squares of 8 x 8, that stay in the cache
+    $mat transposed = fn(self) {
+        let m := self->1.*; let n := self->2.*; let l := self->3.*; let own := la_room_$t(m * n); let a := self->0.*; let i := 0 as ulong;
+        while i < m {
+            let down := la_least(i + 8, m); let j := 0 as ulong;
+            while j < n {
+                let over := la_least(j + 8, n); let p := i;
+                while p < down { let q := j; let from := a + p * l; while q < over { own[q * m + p] = from[q]; q++; } p++; }
+                j = over;
+            }
+            i = down;
+        }
+        return own, n, m, m;
+    }
+
+    LA_EACH_MAT($mat, add, $T, a[j] + b[j])
+    LA_EACH_MAT($mat, sub, $T, a[j] - b[j])
+    LA_EACH_MAT($mat, times, $T, a[j] * b[j])
+    LA_EACH_MAT($mat, over, $T, a[j] / b[j])
+    void scale = fn(self, $T k) { let i := 0 as ulong; while i < self->1.* { la_scale_$t(self->0.* + i * self->3.*, k, self->2.*); i++; } }
+    $mat scaled = fn(self, $T k) { let out := self.*.copy(); la_scale_$t(.(&out)->0.*, k, self->1.* * self->2.*); return out; }
+    void add_scaled = fn(self, $mat other, $T k) {
+        let o := &other; la_need(self->1.* == o->1.* && self->2.* == o->2.*, "mat.add_scaled: the two aren't of the same size");
+        let i := 0 as ulong; while i < self->1.* { la_axpy_$t(self->0.* + i * self->3.*, o->0.* + i * o->3.*, k, self->2.*); i++; }
+    }
+
+    -- This one gets `k` * a * b more. It can't be one of the two.
+    void mul_add = fn(self, $mat a, $mat b, $T k) {
+        let x := &a; let y := &b; la_need(x->2.* == y->1.* && self->1.* == x->1.* && self->2.* == y->2.*, "mat.mul_add: the sizes don't fit");
+        la_product_$t(x->1.*, y->2.*, x->2.*, k, x->0.*, x->3.*, 1 as ulong, y->0.*, y->3.*, 1 as ulong, self->0.*, self->3.*);
+    }
+    $mat mul = fn(self, $mat other) {
+        let o := &other; la_need(self->2.* == o->1.*, "mat.mul: the first needs as many columns as the second has lines");
+        let out := $mat.init(self->1.*, o->2.*); out.mul_add(self.*, other, 1.0 as $T); return out;
+    }
+    -- This one, transposed, by the other; without making the transposed one
+    $mat turned_mul = fn(self, $mat other) {
+        let o := &other; la_need(self->1.* == o->1.*, "mat.turned_mul: the two need the same lines");
+        let out := $mat.init(self->2.*, o->2.*);
+        la_product_$t(self->2.*, o->2.*, self->1.*, 1.0 as $T, self->0.*, 1 as ulong, self->3.*, o->0.*, o->3.*, 1 as ulong, .(&out)->0.*, o->2.*);
+        return out;
+    }
+    $vec mul_vec = fn(self, $vec x) { let v := &x; la_need(self->2.* == v->1.*, "mat.mul_vec: the vector needs as many items as there are columns"); let own := la_new_$t(self->1.*); la_times_vec_$t(own, self->0.*, self->3.*, v->0.*, self->1.*, self->2.*); return own, self->1.*; }
+    -- The transposed one by the vector: x' * A
+    $vec vec_mul = fn(self, $vec x) { let v := &x; la_need(self->1.* == v->1.*, "mat.vec_mul: the vector needs as many items as there are lines"); let own := la_new_$t(self->2.*); la_vec_times_$t(own, self->0.*, self->3.*, v->0.*, self->1.*, self->2.*); return own, self->2.*; }
+    $mat power = fn(self, int times) {
+        la_need(self->1.* == self->2.* && times >= 0, "mat.power: it needs a square matrix and a power from 0 on");
+        let out := $mat.identity(self->1.*); let base := self.*.copy(); let left := times;
+        while left > 0 {
+            if left & 1 == 1 { let next := out.mul(base); out.deinit(); out = next; }
+            left = left >> 1;
+            if left > 0 { let twice := base.mul(base); base.deinit(); base = twice; }
+        }
+        base.deinit(); return out;
+    }
+
+    $T dot = fn(self, $mat other) { let o := &other; la_need(self->1.* == o->1.* && self->2.* == o->2.*, "mat.dot: the two aren't of the same size"); let s := 0.0 as $T; let i := 0 as ulong; while i < self->1.* { s = s + la_dot_$t(self->0.* + i * self->3.*, o->0.* + i * o->3.*, self->2.*); i++; } return s; }
+    -- Frobenius: the root of the sum of the squares
+    $T norm = fn(self) { if self->3.* == self->2.* : return la_norm_$t(self->0.*, self->1.* * self->2.*); let c := self.*.copy(); let n := c.norm(); c.deinit(); return n; }
+    $T norm_inf = fn(self) { let most := 0.0 as $T; let i := 0 as ulong; while i < self->1.* { let s := self.*.line(i)::norm_1(); if s > most || s != s { most = s; } i++; } return most; }       -- the biggest line
+    $T norm_1 = fn(self) { let t := self.*.transposed(); let n := t.norm_inf(); t.deinit(); return n; }                                                                                   -- the biggest column
+    $T max_abs = fn(self) { let most := 0.0 as $T; let i := 0 as ulong; while i < self->1.* { let s := la_max_abs_$t(self->0.* + i * self->3.*, self->2.*); if s > most || s != s { most = s; } i++; } return most; }
+    $T trace = fn(self) { let s := 0.0 as $T; let i := 0 as ulong; while i < la_least(self->1.*, self->2.*) { s = s + self.*.at(i, i); i++; } return s; }
+    bool near = fn(self, $mat other, $T far) { let o := &other; if self->1.* != o->1.* || self->2.* != o->2.* : return false; let i := 0 as ulong; while i < self->1.* { if !self.*.line(i)::near(o.*.line(i), far) : return false; i++; } return true; }
+
+    -- `how`: who makes the products. `::la_product_job_$t`, or the one of `parallel_linalg`
+    $lufac lu_by = fn(self, fn_ref how) {
+        let n := self->1.*; la_need(n == self->2.*, "mat.lu: it needs a square matrix");
+        let work := self.*.copy(); let pivots := la_take(n * 8 + 8) as ulong*; let good := la_lu_$t(how, n, n, .(&work)->0.*, n, pivots);
+        return $lufac { work, pivots, good };
+    }
+    $lufac lu = fn(self) { self.*.lu_by(::la_product_job_$t) }
+    $T det = fn(self) { let f := self.*.lu(); let d := f.det(); f.deinit(); return d; }
+    -- This * X = B, for all the columns of B. False if there isn't a single solution.
+    |$mat, bool| solve = fn(self, $mat b) { let f := self.*.lu(); let good := f.ok(); let x := f.solve(b); f.deinit(); return x, good; }
+    |$vec, bool| solve = fn(self, $vec b) { let f := self.*.lu(); let good := f.ok(); let x := f.solve(b); f.deinit(); return x, good; }
+    |$mat, bool| inverse = fn(self) { let one := $mat.identity(self->1.*); let f := self.*.lu(); let good := f.ok(); let x := f.solve(one); f.deinit(); one.deinit(); return x, good; }
+
+    -- L, with L * L transposed = this one, that has to be symmetric. False if it isn't positive definite.
+    |$mat, bool| cholesky_by = fn(self, fn_ref how) {
+        let n := self->1.*; la_need(n == self->2.*, "mat.cholesky: it needs a square matrix");
+        let out := self.*.copy(); let c := .(&out)->0.*; let good := la_cholesky_$t(how, n, c, n);
+        let i := 0 as ulong; while i < n { let j := i + 1; while j < n { c[i * n + j] = 0.0 as $T; j++; } i++; }
+        return out, good;
+    }
+    |$mat, bool| cholesky = fn(self) { self.*.cholesky_by(::la_product_job_$t) }
+
+    -- Q, with columns at right angles, and R, triangular. With more lines than columns, only the columns of Q that count.
+    |$mat, $mat| qr_by = fn(self, fn_ref how) {
+        let m := self->1.*; let n := self->2.*; let k := la_least(m, n);
+        let r := self.*.copy(); let v := $mat.init(m, k); let t := $mat.init(k, 48 as ulong); let a := .(&r)->0.*;
+        la_qr_steps_$t(how, m, k, a, n, n, .(&v)->0.*, k, .(&t)->0.*);
+        let q := $mat.init(m, k); let c := .(&q)->0.*; let i := 0 as ulong; while i < k { c[i * k + i] = 1.0 as $T; i++; }
+        la_qr_apply_$t(how, m, k, .(&v)->0.*, k, .(&t)->0.*, false, true, c, k, k);
+        i = 0 as ulong; while i < k { let j := 0 as ulong; while j < i { a[i * n + j] = 0.0 as $T; j++; } i++; }
+        v.deinit(); t.deinit();
+        let short := r.block(0 as ulong, 0 as ulong, k, n)::copy(); r.deinit();
+        return q, short;
+    }
+    |$mat, $mat| qr = fn(self) { self.*.qr_by(::la_product_job_$t) }
+    -- The X that leaves the smallest |this * X - B|. It needs as many lines as columns, or more. False if some columns depend on others.
+    |$mat, bool| least_squares = fn(self, $mat b) {
+        let o := &b; let m := self->1.*; let n := self->2.*; let w := o->2.*; la_need(m >= n && o->1.* == m, "mat.least_squares: the sizes don't fit");
+        let r := self.*.copy(); let v := $mat.init(m, n); let t := $mat.init(n, 48 as ulong); let y := b.copy(); let a := .(&r)->0.*;
+        la_qr_steps_$t(::la_product_job_$t, m, n, a, n, n, .(&v)->0.*, n, .(&t)->0.*);
+        la_qr_apply_$t(::la_product_job_$t, m, n, .(&v)->0.*, n, .(&t)->0.*, true, false, .(&y)->0.*, w, w);
+        let most := 0.0 as $T; let least := 0.0 as $T; let i := 0 as ulong;
+        while i < n { let d := la_abs_$t(a[i * n + i]); if d > most { most = d; } if i == 0 || d < least { least = d; } i++; }
+        let good := n == 0 || least > most * .(LA_EPS_$t as $T);
+        if good { la_upper_$t(::la_product_job_$t, n, w, a, n, 1 as ulong, .(&y)->0.*, w); }
+        let x := y.block(0 as ulong, 0 as ulong, n, w)::copy();
+        r.deinit(); v.deinit(); t.deinit(); y.deinit();
+        return x, good;
+    }
+
+    -- The eigenvalues, from the smallest, and their vectors in columns. This one has to be symmetric: only that is looked for.
+    |$vec, $mat, bool| eigen_symmetric_by = fn(self, fn_ref how) {
+        let n := self->1.*; la_need(n == self->2.*, "mat.eigen_symmetric: it needs a square matrix");
+        let a := self.*.copy(); let d := $vec.init(n + 1); let e := la_new_$t(n + 1); let v := la_new_$t(n * n); let taus := la_new_$t(n + 1); let q := $mat.identity(n);
+        la_tridiagonal_$t(how, n, .(&a)->0.*, n, .(&d)->0.*, e, v, taus); a.deinit();
+        la_reflections_$t(how, n, v, taus, .(&q)->0.*);
+        let turned := q.transposed(); q.deinit(); let lines := .(&turned)->0.*; let values := .(&d)->0.*;
+        let good := la_ql_$t(n, values, e, lines, n, n);
+        let i := 0 as ulong;
+        while i < n { let best := i; let j := i + 1; while j < n { if values[j] < values[best] { best = j; } j++; } if best != i { let x := values[i]; values[i] = values[best]; values[best] = x; la_swap_$t(lines + i * n, lines + best * n, n); } i++; }
+        let out := turned.transposed(); turned.deinit(); la_give(e as byte*); la_give(v as byte*); la_give(taus as byte*);
+        let own := &d; own->1.* = n;
+        return d, out, good;
+    }
+    |$vec, $mat, bool| eigen_symmetric = fn(self) { self.*.eigen_symmetric_by(::la_product_job_$t) }
+
+    -- U, the singular values from the biggest, and V transposed: this = U * S * V'. U and V' have only the part that counts.
+    |$mat, $vec, $mat| svd = fn(self) {
+        let m := self->1.*; let n := self->2.*;
+        if m < n {
+            let t := self.*.transposed(); if var u, s, v := t.svd(); false {}
+            let a := v.transposed(); let b := u.transposed(); t.deinit(); u.deinit(); v.deinit();
+            return a, s, b;
+        }
+        if var q, r := self.*.qr(); false {}
+        -- the eigenvectors of R * R' leave the lines almost at right angles, and Jacobi has only the last digits to find
+        let near := $mat.init(n, n); let whole := r.items(); la_product_$t(n, n, n, 1.0 as $T, whole, n, 1 as ulong, whole, 1 as ulong, n, near.items(), n);
+        if var small, z, _good := near.eigen_symmetric(); true { let turned := z.transposed(); small.deinit(); z.deinit(); near.deinit(); near = turned; }
+        let turns := near; let other := near.mul(r); r.deinit(); r = other;
+        let lines := .(&r)->0.*; let j := .(&turns)->0.*; let _done := la_jacobi_$t(n, lines, n, n, j, n);
+        let s := $vec.init(n); let values := .(&s)->0.*; let i := 0 as ulong;
+        while i < n { values[i] = la_norm_$t(lines + i * n, n); i++; }
+        i = 0 as ulong;
+        while i < n {
+            let best := i; let k := i + 1; while k < n { if values[k] > values[best] { best = k; } k++; }
+            if best != i { let x := values[i]; values[i] = values[best]; values[best] = x; la_swap_$t(lines + i * n, lines + best * n, n); la_swap_$t(j + i * n, j + best * n, n); }
+            i++;
+        }
+        -- the lines of V'; the ones without a value are any that are at right angles with the others
+        i = 0 as ulong; let seed := 0 as ulong; let least := 0.0 as $T; if n > 0 { least = values[0] * .(LA_EPS_$t as $T) * 2.0 as $T; }      -- the limit of `la_jacobi_$t`
+        while i < n {
+            let mine := lines + i * n;
+            if values[i] > least { let k := 0 as ulong; while k < n { mine[k] = mine[k] / values[i]; k++; } }
+            else {
+                values[i] = 0.0 as $T; let tries := 0 as ulong; let k := 0 as ulong; let size := 0.0 as $T;
+                while tries < n {
+                    k = 0 as ulong; while k < n { mine[k] = 0.0 as $T; k++; } mine[seed] = 1.0 as $T; seed = .(seed + 1) % n;
+                    let again := 0; while again < 2 { k = 0 as ulong; while k < i { la_axpy_$t(mine, lines + k * n, 0.0 as $T - la_dot_$t(mine, lines + k * n, n), n); k++; } size = la_norm_$t(mine, n); if size * size * .(n as int as $T) < 0.5 as $T { again = 2; } else { k = 0 as ulong; while k < n { mine[k] = mine[k] / size; k++; } } again++; }
+                    if again == 2 { tries = n; }
+                    tries++;
+                }
+            }
+            i++;
+        }
+        let u := $mat.init(m, n); let from := &q; la_product_$t(m, n, n, 1.0 as $T, from->0.*, n, 1 as ulong, j, 1 as ulong, n, .(&u)->0.*, n);
+        q.deinit(); turns.deinit();
+        return u, s, r;
+    }
+    -- What is under `most * the biggest size * eps` counts as zero
+    ulong rank = fn(self) {
+        if var u, s, v := self.*.svd(); false {}
+        let k := 0 as ulong; let c := s.items(); let size := self->1.*; if self->2.* > size { size = self->2.*; }
+        while k < s.size() && c[k] > c[0] * .(size as int as $T) * .(LA_EPS_$t as $T) { k++; }
+        u.deinit(); s.deinit(); v.deinit(); return k;
+    }
+    -- How many times an error can grow in `solve`. A singular one gives infinity.
+    $T condition = fn(self) { if var u, s, v := self.*.svd(); false {} let k := s.at(0 as ulong) / s.at(s.size() - 1); u.deinit(); s.deinit(); v.deinit(); return k; }
+    $mat pseudo_inverse = fn(self) {
+        if var u, s, v := self.*.svd(); false {}
+        let c := s.items(); let k := 0 as ulong; let size := self->1.*; if self->2.* > size { size = self->2.*; }
+        while k < s.size() { let f := 0.0 as $T; if c[k] > c[0] * .(size as int as $T) * .(LA_EPS_$t as $T) { f = 1.0 as $T / c[k]; } let l := v.line(k); l.scale(f); k++; }
+        let a := &v; let b := &u; let out := $mat.init(self->2.*, self->1.*);
+        la_product_$t(self->2.*, self->1.*, s.size(), 1.0 as $T, a->0.*, 1 as ulong, a->3.*, b->0.*, 1 as ulong, b->3.*, .(&out)->0.*, self->1.*);
+        u.deinit(); s.deinit(); v.deinit(); return out;
+    }
+}
+
+-- To solve many systems with the same matrix: the work is made only once
+extend $lufac {
+    bool ok = fn(self) { self->2.* }
+    void deinit = fn(self) { let m := self->0; m.*.deinit(); la_give(self->1.* as byte*); self->1.* = nullptr as ulong*; }
+    $T det = fn(self) {
+        let m := self->0; let n := m->1.*; let d := 1.0 as $T; let p := self->1.*; let i := 0 as ulong;
+        while i < n { d = d * m.*.at(i, i); if p[i] != i { d = 0.0 as $T - d; } i++; }
+        return d;
+    }
+    $mat solve_by = fn(self, fn_ref how, $mat b) {
+        let m := self->0; let n := m->1.*; let o := &b; la_need(o->1.* == n, "solve: B needs as many lines as the matrix");
+        let x := b.copy(); if !self->2.* : return x;
+        let c := .(&x)->0.*; let w := o->2.*; la_swap_lines_$t(c, w, w, self->1.*, 0 as ulong, n);
+        la_lower_$t(how, n, w, m->0.*, n, 1 as ulong, true, c, w); la_upper_$t(how, n, w, m->0.*, n, 1 as ulong, c, w);
+        return x;
+    }
+    $mat solve = fn(self, $mat b) { self.*.solve_by(::la_product_job_$t, b) }
+    $vec solve = fn(self, $vec b) {
+        let m := self->0; let n := m->1.*; la_need(b.size() == n, "solve: the vector needs as many items as the matrix has lines");
+        let x := b.copy(); if !self->2.* : return x;
+        let c := .(&x)->0.*; let p := self->1.*; let i := 0 as ulong; while i < n { let v := c[i]; c[i] = c[p[i]]; c[p[i]] = v; i++; }
+        la_lower_vec_$t(n, m->0.*, n, true, c); la_upper_vec_$t(n, m->0.*, n, c);
+        return x;
+    }
+}
+
+-- --------------------------------------------------------------------------------------------- tensors
+
+-- The items, how many axes, the size of each one, and from one of its items to the next
+using $tensor = |$T*, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong, ulong|;
+
+$tensor la_tensor_$t = fn($T* items) {
+    let z := 0 as ulong;
+    return $tensor { items, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z };
+}
+ulong* la_sizes_$t = fn($tensor* x) { x->2 as ulong* }
+ulong* la_steps_$t = fn($tensor* x) { x->10 as ulong* }
+-- The steps of items that are together, and how many they are
+ulong la_together_$t = fn($tensor* x) {
+    let sizes := la_sizes_$t(x); let steps := la_steps_$t(x); let i := x->1.*; let all := 1 as ulong;
+    while i > 0 { i -= 1; steps[i] = all; all = all * sizes[i]; }
+    return all;
+}
+-- to[i] = or += or the smallest or the biggest, for views of the same sizes
+void la_gather_$t = fn($tensor* to, $tensor* from, int what) {
+    let sizes := la_sizes_$t(to); let st := la_steps_$t(to); let sf := la_steps_$t(from); let rank := to->1.*;
+    let n := 1 as ulong; let one := 1 as ulong; let i := 0 as ulong; while i < rank { if sizes[i] == 0 : return; i++; }
+    -- the last axes together, while they are in order in the two
+    let inside := rank;
+    while inside > 0 && st[inside - 1] == n && sf[inside - 1] == n { inside -= 1; n = n * sizes[inside]; }
+    let a := one; let b := one; if inside == rank && rank > 0 { inside = rank - 1; n = sizes[inside]; a = st[inside]; b = sf[inside]; }
+    let where := .[ulong; 8] { 0, 0, 0, 0, 0, 0, 0, 0 }; let x := 0 as ulong; let y := 0 as ulong; let going := true;
+    while going {
+        let p := to->0.* + x; let q := from->0.* + y; i = 0 as ulong;
+        if a == 1 && b == 1 && what < 2 { if what == 0 { mem_copy(p as byte*, q as byte*, n * .(@sizeof($T) as ulong)); } else { while i < n { p[i] = p[i] + q[i]; i++; } } }
+        else {
+            while i < n {
+                let v := q[i * b]; let at := p + i * a;
+                if what == 0 { at.* = v; } else if what == 1 { at.* = at.* + v; } else if what == 2 { if v < at.* { at.* = v; } } else { if v > at.* { at.* = v; } }
+                i++;
+            }
+        }
+        going = la_next(&where as ulong*, inside, sizes, st, sf, &x, &y);
+    }
+}
+-- The two seen with the sizes of the answer: an axis of 1, or that isn't there, repeats its only item
+$tensor la_broadcast_$t = fn($tensor* a, $tensor* b, ulong* sa, ulong* sb) {
+    let out := la_tensor_$t(nullptr as $T*); let o := &out; let rank := a->1.*; if b->1.* > rank { rank = b->1.*; } o->1.* = rank;
+    let sizes := la_sizes_$t(o); let i := 0 as ulong;
+    while i < rank {
+        let na := 1 as ulong; let nb := 1 as ulong; sa[i] = 0 as ulong; sb[i] = 0 as ulong;
+        if i + a->1.* >= rank { let k := i + a->1.* - rank; na = la_sizes_$t(a)[k]; if na != 1 { sa[i] = la_steps_$t(a)[k]; } }
+        if i + b->1.* >= rank { let k := i + b->1.* - rank; nb = la_sizes_$t(b)[k]; if nb != 1 { sb[i] = la_steps_$t(b)[k]; } }
+        la_need(na == nb || na == 1 || nb == 1, "tensor: the sizes of the two don't fit");
+        sizes[i] = na; if na == 1 { sizes[i] = nb; }
+        i++;
+    }
+    o->0.* = la_room_$t(la_together_$t(o)); return out;
+}
+
+extend $tensor {
+    $tensor init = fn(ulong* sizes, ulong rank) {                                       -- with zeros
+        la_need(rank <= LA_MOST, "tensor: up to 8 axes"); let out := la_tensor_$t(nullptr as $T*); let o := &out; o->1.* = rank;
+        let i := 0 as ulong; while i < rank { la_sizes_$t(o)[i] = sizes[i]; i++; }
+        o->0.* = la_new_$t(la_together_$t(o)); return out;
+    }
+    $tensor init = fn(ulong a) { let s := .[ulong; 1] { a }; return $tensor.init(&s as ulong*, 1 as ulong); }
+    $tensor init = fn(ulong a, ulong b) { let s := .[ulong; 2] { a, b }; return $tensor.init(&s as ulong*, 2 as ulong); }
+    $tensor init = fn(ulong a, ulong b, ulong c) { let s := .[ulong; 3] { a, b, c }; return $tensor.init(&s as ulong*, 3 as ulong); }
+    $tensor init = fn(ulong a, ulong b, ulong c, ulong d) { let s := .[ulong; 4] { a, b, c, d }; return $tensor.init(&s as ulong*, 4 as ulong); }
+    -- A copy of `items`, in the order of the last axis first
+    $tensor from = fn($T* items, ulong* sizes, ulong rank) { let out := $tensor.init(sizes, rank); mem_copy(.(&out)->0.* as byte*, items as byte*, out.count() * .(@sizeof($T) as ulong)); return out; }
+    $tensor filled = fn(ulong* sizes, ulong rank, $T v) { let out := $tensor.init(sizes, rank); let c := .(&out)->0.*; let n := out.count(); let i := 0 as ulong; while i < n { c[i] = v; i++; } return out; }
+    $tensor of_mat = fn($mat m) { let x := &m; let out := la_tensor_$t(x->0.*); let o := &out; o->1.* = 2 as ulong; o->2.* = x->1.*; o->3.* = x->2.*; o->10.* = x->3.*; o->11.* = 1 as ulong; return out; }      -- a view
+    void deinit = fn(self) { la_give(self->0.* as byte*); self->0.* = nullptr as $T*; self->1.* = 0 as ulong; }
+    $T* items = fn(self) { self->0.* }
+    ulong rank = fn(self) { self->1.* }
+    ulong size = fn(self, ulong axis) { la_need(axis < self->1.*, "tensor.size: there is no such axis"); return la_sizes_$t(self)[axis]; }
+    ulong count = fn(self) { let n := 1 as ulong; let i := 0 as ulong; while i < self->1.* { n = n * la_sizes_$t(self)[i]; i++; } return n; }
+    bool is_together = fn(self) { if self->1.* == 0 : return true; if var _n, step, good := la_joined(la_sizes_$t(self), la_steps_$t(self), 0 as ulong, self->1.*); true { return good && step == 1 || self.*.count() <= 1; } false }
+    $tensor copy = fn(self) { let out := $tensor.init(la_sizes_$t(self), self->1.*); la_gather_$t(&out, self, 0); return out; }
+    -- It has to be of 2 axes, or 1: a view
+    $mat as_mat = fn(self) { la_need(self->1.* == 2 && self->11.* == 1, "tensor.as_mat: it needs 2 axes, and the last one in order (`copy` does it)"); return self->0.*, self->2.*, self->3.*, self->10.*; }
+    $vec as_vec = fn(self) { la_need(self.*.is_together(), "tensor.as_vec: its items aren't together (`copy` does it)"); return self->0.*, self.*.count(); }
+
+    $T* place = fn(self, ulong* where) { let at := 0 as ulong; let i := 0 as ulong; while i < self->1.* { at += where[i] * la_steps_$t(self)[i]; i++; } return self->0.* + at; }
+    $T at = fn(self, ulong* where) { let p := self.*.place(where); p.* }
+    $T at = fn(self, ulong i) { let c := self->0.*; c[i * self->10.*] }
+    $T at = fn(self, ulong i, ulong j) { let c := self->0.*; c[i * self->10.* + j * self->11.*] }
+    $T at = fn(self, ulong i, ulong j, ulong k) { let c := self->0.*; c[i * self->10.* + j * self->11.* + k * self->12.*] }
+    $T at = fn(self, ulong i, ulong j, ulong k, ulong l) { let c := self->0.*; c[i * self->10.* + j * self->11.* + k * self->12.* + l * self->13.*] }
+    void set = fn(self, ulong* where, $T v) { let p := self.*.place(where); p.* = v; }
+    void set = fn(self, ulong i, $T v) { let c := self->0.*; c[i * self->10.*] = v; }
+    void set = fn(self, ulong i, ulong j, $T v) { let c := self->0.*; c[i * self->10.* + j * self->11.*] = v; }
+    void set = fn(self, ulong i, ulong j, ulong k, $T v) { let c := self->0.*; c[i * self->10.* + j * self->11.* + k * self->12.*] = v; }
+    void set = fn(self, ulong i, ulong j, ulong k, ulong l, $T v) { let c := self->0.*; c[i * self->10.* + j * self->11.* + k * self->12.* + l * self->13.*] = v; }
+
+    -- The views: the same items, seen in another way
+    $tensor reshape = fn(self, ulong* sizes, ulong rank) {
+        la_need(rank <= LA_MOST && self.*.is_together(), "tensor.reshape: its items aren't together (`copy` does it)");
+        let out := la_tensor_$t(self->0.*); let o := &out; o->1.* = rank; let i := 0 as ulong; while i < rank { la_sizes_$t(o)[i] = sizes[i]; i++; }
+        la_need(la_together_$t(o) == self.*.count(), "tensor.reshape: the new sizes don't have as many items"); return out;
+    }
+    -- The axis i of the answer is the axis order[i] of this one
+    $tensor permute = fn(self, ulong* order) {
+        let out := la_tensor_$t(self->0.*); let o := &out; let n := self->1.*; o->1.* = n; let i := 0 as ulong; let seen := 0 as ulong;
+        while i < n { la_need(order[i] < n && .(seen >> order[i] & 1) == 0, "tensor.permute: each axis goes once"); seen = seen | .(1 as ulong) << order[i]; la_sizes_$t(o)[i] = la_sizes_$t(self)[order[i]]; la_steps_$t(o)[i] = la_steps_$t(self)[order[i]]; i++; }
+        return out;
+    }
+    $tensor transposed = fn(self, ulong a, ulong b) { let order := .[ulong; 8] { 0, 1, 2, 3, 4, 5, 6, 7 }; let p := &order as ulong*; p[a] = b; p[b] = a; return self.*.permute(p); }
+    $tensor slice = fn(self, ulong axis, ulong from, ulong to) {
+        la_need(axis < self->1.* && from <= to && to <= la_sizes_$t(self)[axis], "tensor.slice: out of the tensor");
+        let out := self.*; let o := &out; o->0.* = self->0.* + from * la_steps_$t(self)[axis]; la_sizes_$t(o)[axis] = to - from; return out;
+    }
+    -- Without that axis: the part number `i` of it
+    $tensor select = fn(self, ulong axis, ulong i) {
+        la_need(axis < self->1.* && i < la_sizes_$t(self)[axis], "tensor.select: out of the tensor");
+        let out := la_tensor_$t(self->0.* + i * la_steps_$t(self)[axis]); let o := &out; o->1.* = self->1.* - 1; let k := 0 as ulong;
+        while k + 1 < self->1.* { let from := k; if k >= axis { from = k + 1; } la_sizes_$t(o)[k] = la_sizes_$t(self)[from]; la_steps_$t(o)[k] = la_steps_$t(self)[from]; k++; }
+        return out;
+    }
+
+    LA_EACH_TENSOR($tensor, add, $T, $t, x + y)
+    LA_EACH_TENSOR($tensor, sub, $T, $t, x - y)
+    LA_EACH_TENSOR($tensor, times, $T, $t, x * y)
+    LA_EACH_TENSOR($tensor, over, $T, $t, x / y)
+    $tensor scaled = fn(self, $T k) { let out := self.*.copy(); la_scale_$t(.(&out)->0.*, k, out.count()); return out; }
+
+    $T sum = fn(self) { if self.*.is_together() : return la_sum_$t(self->0.*, self.*.count()); let c := self.*.copy(); let s := c.sum(); c.deinit(); return s; }
+    $T mean = fn(self) { self.*.sum() / .(self.*.count() as int as $T) }
+    $T min = fn(self) { let c := self.*.copy(); let v := c.as_vec()::min(); c.deinit(); return v; }
+    $T max = fn(self) { let c := self.*.copy(); let v := c.as_vec()::max(); c.deinit(); return v; }
+    -- Along one axis, that isn't in the answer
+    $tensor along = fn(self, ulong axis, int what) {
+        la_need(axis < self->1.* && la_sizes_$t(self)[axis] > 0, "tensor: there is no such axis, or it's empty");
+        let first := self.*.select(axis, 0 as ulong); let out := first.copy(); let i := 1 as ulong; let n := la_sizes_$t(self)[axis];
+        if what == 1 && axis + 1 == self->1.* && self.*.is_together() { let c := .(&out)->0.*; let many := out.count(); i = 0 as ulong; while i < many { c[i] = la_sum_$t(self->0.* + i * n, n); i++; } return out; }
+        while i < n { let part := self.*.select(axis, i); la_gather_$t(&out, &part, what); i++; }
+        return out;
+    }
+    $tensor sum = fn(self, ulong axis) { self.*.along(axis, 1) }
+    $tensor min = fn(self, ulong axis) { self.*.along(axis, 2) }
+    $tensor max = fn(self, ulong axis) { self.*.along(axis, 3) }
+    $tensor mean = fn(self, ulong axis) { let out := self.*.along(axis, 1); la_scale_$t(.(&out)->0.*, 1.0 as $T / .(self.*.size(axis) as int as $T), out.count()); return out; }
+
+    -- The last two axes are matrices, and the ones before them are batches, that can be repeated
+    $tensor matmul = fn(self, $tensor other) {
+        let o := &other; let ra := self->1.*; let rb := o->1.*; la_need(ra >= 2 && rb >= 2, "tensor.matmul: it needs 2 axes or more");
+        let na := la_sizes_$t(self); let nb := la_sizes_$t(o); let ta := la_steps_$t(self); let tb := la_steps_$t(o);
+        let m := na[ra - 2]; let k := na[ra - 1]; let n := nb[rb - 1]; la_need(nb[rb - 2] == k, "tensor.matmul: the first needs as many columns as the second has lines");
+        let rank := ra; if rb > rank { rank = rb; } let batch := rank - 2; let all := .[ulong; 24] { :: }; let sizes := &all as ulong*; la_clear(sizes, 24 as ulong); let sa := sizes + 8; let sb := sa + 8; let i := 0 as ulong;
+        while i < batch {
+            let x := 1 as ulong; let y := 1 as ulong;
+            if i + ra >= rank { x = na[i + ra - rank]; if x != 1 { sa[i] = ta[i + ra - rank]; } }
+            if i + rb >= rank { y = nb[i + rb - rank]; if y != 1 { sb[i] = tb[i + rb - rank]; } }
+            la_need(x == y || x == 1 || y == 1, "tensor.matmul: the batches don't fit"); sizes[i] = x; if x == 1 { sizes[i] = y; }
+            i++;
+        }
+        sizes[batch] = m; sizes[batch + 1] = n;
+        let out := $tensor.init(sizes, rank); if out.count() == 0 || k == 0 : return out;
+        let where := .[ulong; 8] { 0, 0, 0, 0, 0, 0, 0, 0 }; let p := 0 as ulong; let q := 0 as ulong; let to := .(&out)->0.*; let going := true;
+        while going {
+            la_product_$t(m, n, k, 1.0 as $T, self->0.* + p, ta[ra - 2], ta[ra - 1], o->0.* + q, tb[rb - 2], tb[rb - 1], to, n);
+            to = to + m * n; going = la_next(&where as ulong*, batch, sizes, sa, sb, &p, &q);
+        }
+        return out;
+    }
+
+    -- Einstein's sums, for two tensors. Each axis has a letter: `"ij,jk->ik"` is a product of matrices, `"bij,bjk->bik"` some of them,
+    -- `"i,j->ij"` an outer product and `"ij,ij->"` a dot. A letter that isn't in the answer is added up. In one tensor, each goes once.
+    $tensor einsum = fn(c_strz how, $tensor a, $tensor b) {
+        let la := how; let na := 0 as ulong; while how[na] != 44 && how[na] != 0 { na++; }
+        la_need(how[na] == 44, "einsum: it's written as \"ij,jk->ik\""); let lb := how + na + 1; let nb := 0 as ulong; while lb[nb] != 45 && lb[nb] != 0 { nb++; }
+        la_need(lb[nb] == 45 && lb[nb + 1] == 62, "einsum: it's written as \"ij,jk->ik\""); let lo := lb + nb + 2; let no := 0 as ulong; while lo[no] != 0 { no++; }
+        let x := &a; let y := &b; la_need(na == x->1.* && nb == y->1.* && no <= LA_MOST, "einsum: each tensor needs a letter for each axis");
+        -- the axes of each one, in the order: batches, only in A (or B), added up; and the order in the answer
+        let room := .[ulong; 32] { :: }; let oa := &room as ulong*; let ob := oa + 8; let made := ob + 8; let sizes := made + 8; let batch := 0 as ulong; let i := 0 as ulong; let ca := 0 as ulong; let cb := 0 as ulong; let rank := 0 as ulong;
+        la_letters(la, na); la_letters(lb, nb); la_letters(lo, no);
+        while i < no { let p := la_letter(la, na, lo[i]); let q := la_letter(lb, nb, lo[i]); la_need(p < na || q < nb, "einsum: a letter of the answer isn't in the two"); if p < na && q < nb { oa[ca] = p; ob[cb] = q; ca++; cb++; made[rank] = i; sizes[rank] = la_sizes_$t(x)[p]; rank++; } i++; }
+        batch = rank; i = 0 as ulong;
+        while i < na { let r := la_letter(lo, no, la[i]); if r < no && la_letter(lb, nb, la[i]) == nb { oa[ca] = i; ca++; made[rank] = r; sizes[rank] = la_sizes_$t(x)[i]; rank++; } i++; }
+        let left := rank; i = 0 as ulong; let wa := a; let wb := b; let own_a := false; let own_b := false;
+        while i < na { let q := la_letter(lb, nb, la[i]); if q < nb { la_need(la_sizes_$t(x)[i] == la_sizes_$t(y)[q], "einsum: a letter has two sizes"); if la_letter(lo, no, la[i]) == no { oa[ca] = i; ca++; ob[cb] = q; cb++; } } i++; }
+        let summed := ca; i = 0 as ulong;
+        while i < nb { let r := la_letter(lo, no, lb[i]); if r < no && la_letter(la, na, lb[i]) == na { ob[cb] = i; cb++; made[rank] = r; sizes[rank] = la_sizes_$t(y)[i]; rank++; } i++; }
+        -- the letters of only one, that aren't in the answer: added up before
+        la_need(ca == na && cb == nb, "einsum: a letter that is in only one tensor has to be in the answer (`sum` of that axis, before)");
+        wa = a.permute(oa); wb = b.permute(ob); let pa := &wa; let pb := &wb; let middle := summed - left;
+        if var m, sm, g1 := la_joined(la_sizes_$t(pa), la_steps_$t(pa), batch, left); true {
+            if var k, sk, g2 := la_joined(la_sizes_$t(pa), la_steps_$t(pa), left, na); true { if !g1 || !g2 { wa = wa.copy(); own_a = true; } }
+        }
+        if var k, sk, g1 := la_joined(la_sizes_$t(pb), la_steps_$t(pb), batch, batch + middle); true {
+            if var n, sn, g2 := la_joined(la_sizes_$t(pb), la_steps_$t(pb), batch + middle, nb); true { if !g1 || !g2 { wb = wb.copy(); own_b = true; } }
+        }
+        let out := $tensor.init(sizes, rank); let where := .[ulong; 8] { 0, 0, 0, 0, 0, 0, 0, 0 }; let p := 0 as ulong; let q := 0 as ulong; let to := .(&out)->0.*; let going := out.count() > 0;
+        if var m, sm, _g1 := la_joined(la_sizes_$t(pa), la_steps_$t(pa), batch, left); true { if var k, sk, _g2 := la_joined(la_sizes_$t(pa), la_steps_$t(pa), left, na); true {
+            if var _k, tk, _g3 := la_joined(la_sizes_$t(pb), la_steps_$t(pb), batch, batch + middle); true { if var n, sn, _g4 := la_joined(la_sizes_$t(pb), la_steps_$t(pb), batch + middle, nb); true {
+                while going {
+                    la_product_$t(m, n, k, 1.0 as $T, pa->0.* + p, sm, sk, pb->0.* + q, tk, sn, to, n);
+                    to = to + m * n; going = la_next(&where as ulong*, batch, sizes, la_steps_$t(pa), la_steps_$t(pb), &p, &q);
+                }
+            } }
+        } }
+        if own_a { wa.deinit(); } if own_b { wb.deinit(); }
+        -- in the order that was asked for
+        let back := .[ulong; 8] { :: }; let order := &back as ulong*; let same := true; i = 0 as ulong; while i < rank { order[made[i]] = i; if made[i] != i { same = false; } i++; }
+        if same : return out;
+        let seen := out.permute(order); let good := seen.copy(); out.deinit(); return good;
+    }
+    -- The last `axes` of this one with the first ones of the other
+    $tensor contract = fn(self, $tensor other, ulong axes) {
+        let o := &other; let na := self->1.*; let nb := o->1.*; la_need(axes <= na && axes <= nb && na + nb - 2 * axes <= LA_MOST, "tensor.contract: the axes don't fit");
+        let text := .[ulong; 5] { 0, 0, 0, 0, 0 }; let c := &text as byte*; let at := 0 as ulong; let i := 0 as ulong;
+        while i < na { c[at] = .(97 + i) as byte; at++; i++; } c[at] = 44 as byte; at++;
+        i = 0 as ulong; while i < nb { c[at] = .(97 + na - axes + i) as byte; at++; i++; } c[at] = 45 as byte; c[at + 1] = 62 as byte; at += 2;
+        i = 0 as ulong; while i < na - axes { c[at] = .(97 + i) as byte; at++; i++; }
+        i = axes; while i < nb { c[at] = .(97 + na - axes + i) as byte; at++; i++; }
+        return $tensor.einsum(c as c_strz, self.*, other);
+    }
+    bool near = fn(self, $tensor other, $T far) {
+        let o := &other; if self->1.* != o->1.* : return false; let i := 0 as ulong; while i < self->1.* { if la_sizes_$t(self)[i] != la_sizes_$t(o)[i] : return false; i++; }
+        let a := self.*.copy(); let b := other.copy(); let good := a.as_vec()::near(b.as_vec(), far); a.deinit(); b.deinit(); return good;
+    }
+}
+}
