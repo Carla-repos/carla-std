@@ -67,16 +67,27 @@ constexpr(runa: arch == "wasm64") {
     export byte* carla_web_alloc = fn(uint size) { web_alloc(size) }
 }
 
+-- Where the size is, before what `alloc` gives: this way it starts in a line of the cache, and nothing small is in two of them
+const ALLOC_HEAD := 64;
+
+-- How much is asked to Linux. It only puts a big block where the big pages (2 MB) start if it's made of whole ones, and with
+-- them the processor finds each place much faster. What nobody touches doesn't take memory.
+ulong alloc_total = fn(ulong size) {
+    let total := size + ALLOC_HEAD;
+    if total < 4194304 { return total; }
+    .(total + 2097151) / 2097152 * 2097152
+}
+
 byte* alloc = fn(ulong size) {
     constexpr(runa: arch == "wasm64")
     {   return web_alloc(size as uint); }
 
     constexpr(runa: os == Linux and arch == x86_64) {
-        let total := size + 8;
+        let total := alloc_total(size);
         let addr  := syscall! 0x9(0, total, 3, 0x22, -1, 0) as uint;
         let base := addr as uint*;
         base[0] = total as uint;
-        let user := addr + 8;
+        let user := addr + ALLOC_HEAD;
         user as byte*
     }
 
@@ -85,20 +96,20 @@ byte* alloc = fn(ulong size) {
     }
 
     constexpr(runa: arch == llvm and os == Linux and larch == x86_64) {
-        let total := size + 8;
+        let total := alloc_total(size);
         let addr  := syscall! 0x9(0, total, 3, 0x22, -1, 0) as uint;
         let base := addr as uint*;
         base[0] = total as uint;
-        let user := addr + 8;
+        let user := addr + ALLOC_HEAD;
         user as byte*
     }
 
     constexpr(runa: arch == llvm and os == Linux and larch ~= x86_64) {
-        let total := size + 8;
+        let total := alloc_total(size);
         let addr  := syscall! 0xDE(0, total, 3, 0x22, -1, 0) as uint;
         let base := addr as uint*;
         base[0] = total as uint;
-        let user := addr + 8;
+        let user := addr + ALLOC_HEAD;
         user as byte*
     }
 
@@ -113,21 +124,21 @@ byte* alloc = fn(ulong size) {
     {   return calloc(1 as uint, size as uint); }
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin) {
-        let total := size + 8;
+        let total := alloc_total(size);
         let addr  := syscall! 0xDE(0, total, 3, 0x22, -1, 0) as uint;
         let base := addr as uint*;
         base[0] = total as uint;
-        let user := addr + 8;
+        let user := addr + ALLOC_HEAD;
         user as byte*
     }
 
     -- macOS: mmap is 197, and MAP_PRIVATE | MAP_ANON is 0x1002 there
     constexpr(runa: arch == aarch64 and os == Darwin) {
-        let total := size + 8;
+        let total := alloc_total(size);
         let addr  := syscall! 0xC5(0, total, 3, 0x1002, -1, 0) as uint;
         let base := addr as uint*;
         base[0] = total as uint;
-        let user := addr + 8;
+        let user := addr + ALLOC_HEAD;
         user as byte*
     }
 
@@ -142,7 +153,7 @@ void dump = fn(byte *ptr) {
 
     constexpr(runa: os == Linux and arch == x86_64) {
         let raw  := ptr as uint;
-        let addr := raw - 8;
+        let addr := raw - ALLOC_HEAD;
 
         let base := addr as uint*;
         let len  := base[0];
@@ -156,7 +167,7 @@ void dump = fn(byte *ptr) {
 
     constexpr(runa: arch == llvm and os == Linux and larch == x86_64) {
         let raw  := ptr as uint;
-        let addr := raw - 8;
+        let addr := raw - ALLOC_HEAD;
 
         let base := addr as uint*;
         let len  := base[0];
@@ -166,7 +177,7 @@ void dump = fn(byte *ptr) {
 
     constexpr(runa: arch == llvm and os == Linux and larch ~= x86_64) {
         let raw  := ptr as uint;
-        let addr := raw - 8;
+        let addr := raw - ALLOC_HEAD;
 
         let base := addr as uint*;
         let len  := base[0];
@@ -186,7 +197,7 @@ void dump = fn(byte *ptr) {
 
     constexpr(runa: arch == aarch64 and os ~= Windows and os ~= Darwin) {
         let raw  := ptr as uint;
-        let addr := raw - 8;
+        let addr := raw - ALLOC_HEAD;
 
         let base := addr as uint*;
         let len  := base[0];
@@ -196,7 +207,7 @@ void dump = fn(byte *ptr) {
 
     constexpr(runa: arch == aarch64 and os == Darwin) {
         let raw  := ptr as uint;
-        let addr := raw - 8;
+        let addr := raw - ALLOC_HEAD;
 
         let base := addr as uint*;
         let len  := base[0];

@@ -114,7 +114,7 @@ extend uart {
     void print = fn(self, c_strz s) { let i := 0; while s[i] != 0 { hal_uart_put(s[i] as uint8); i++; } }
     void print = fn(self, string s) { let o := &s; let from := o->1.*; let i := 0 as ulong; while i < o->0.* { hal_uart_put(from[i] as uint8); i++; } }
     void print = fn(self, bool v) { if v { self.*.print("true"); } else { self.*.print("false"); } }
-    @for |t, wide| in (|uint8, uint32|, |uint16, uint32|, |uint32, uint32|, |uint, uint32|) {
+    @for | t, wide | in (|uint8, uint32|, |uint16, uint32|, |uint32, uint32|, |uint, uint32|) {
         void print = fn(self, $t v) { serial_number(v as $wide); }
     }
     @for t in (int8, int16, int32, int) {
@@ -296,7 +296,7 @@ extend wifi_state {
     }
 }
 
-using wifi = |bool|;                            -- if the radio started
+using wifi = |bool|;                                                             -- if the radio started
 using wifi_network = |uint64, uint64, uint64, uint64, byte, int, int, bool|;     -- the 33 bytes of the name, the signal, the channel, and if it is open
 constexpr(runa: chip == "esp32" or chip == "esp32s3" or chip == "esp32c3") {
     extend wifi_network {

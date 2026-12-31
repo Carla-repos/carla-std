@@ -7,6 +7,7 @@
 --   wasm64               the instructions of wasm for a copy and a fill, and words of 8
 --   x86_64 and aarch64   blocks of 64 bytes (`uint512`: SSE2 on x86_64), then words of 8
 --                        and the searches look at 16 bytes at a time, with SSE2 or NEON
+--                        when the program is for the processor of this machine (`avx2` in a `constexpr`), 32 of them
 --   llvm                 plain loops, which it knows and turns into vectors or `memcpy`
 --   microcontrollers     words of the machine when both sides are aligned
 
@@ -34,9 +35,41 @@ constexpr(runa: arch == "wasm64") {
     extern void __wasm_set = fn(byte* to, int32 value, ulong bytes);
 }
 
+-- With AVX2, 64 bytes at a time: how many of them were done. `bytes` has at least 64.
+constexpr(runa: arch == x86_64 and avx2 == 1) {
+    ulong vector_copy = fn(byte* to, byte* from, ulong bytes) {
+        let i := 0 as ulong; let last := bytes - 64;
+        asm!("2: vmovdqu ymm0, [{2} + {0}]", "vmovdqu ymm1, [{2} + {0} + 32]", "vmovdqu [{1} + {0}], ymm0", "vmovdqu [{1} + {0} + 32], ymm1",
+             "add {0}, 64", "cmp {0}, {3}", "jbe 2b", "vzeroupper", inout(reg) i, in(reg) to, in(reg) from, in(reg) last, clobber(xmm0, xmm1));
+        i
+    }
+    ulong vector_fill = fn(byte* to, uint64 pattern, ulong bytes) {
+        let i := 0 as ulong; let last := bytes - 64;
+        asm!("vmovq xmm0, {2}", "vpbroadcastq ymm0, xmm0", "2: vmovdqu [{1} + {0}], ymm0", "vmovdqu [{1} + {0} + 32], ymm0",
+             "add {0}, 64", "cmp {0}, {3}", "jbe 2b", "vzeroupper", inout(reg) i, in(reg) to, in(reg) pattern, in(reg) last, clobber(xmm0));
+        i
+    }
+    -- From the end to the start: how many are left, less than 64
+    ulong vector_copy_down = fn(byte* to, byte* from, ulong bytes) {
+        let i := bytes;
+        asm!("2: vmovdqu ymm0, [{2} + {0} - 32]", "vmovdqu ymm1, [{2} + {0} - 64]", "vmovdqu [{1} + {0} - 32], ymm0", "vmovdqu [{1} + {0} - 64], ymm1",
+             "sub {0}, 64", "cmp {0}, 64", "jae 2b", "vzeroupper", inout(reg) i, in(reg) to, in(reg) from, clobber(xmm0, xmm1));
+        i
+    }
+    -- It stops in the first 64 that aren't the same
+    ulong vector_same = fn(byte* a, byte* b, ulong bytes) {
+        let i := 0 as ulong; let last := bytes - 64; let mark := 0 as uint32;
+        asm!("2: vmovdqu ymm0, [{1} + {0}]", "vmovdqu ymm1, [{1} + {0} + 32]", "vpcmpeqb ymm0, ymm0, [{2} + {0}]", "vpcmpeqb ymm1, ymm1, [{2} + {0} + 32]", "vpand ymm0, ymm0, ymm1",
+             "vpmovmskb {4}, ymm0", "cmp {4}, -1", "jne 3f", "add {0}, 64", "cmp {0}, {3}", "jbe 2b", "3: vzeroupper",
+             inout(reg) i, in(reg) a, in(reg) b, in(reg) last, inout(reg) mark, clobber(xmm0, xmm1));
+        i
+    }
+}
+
 void mem_copy = fn(byte* to, byte* from, ulong bytes) {
     constexpr(runa: arch == "wasm64") { __wasm_copy(to, from, bytes); return; }
     let i := 0 as ulong;
+    constexpr(runa: arch == x86_64 and avx2 == 1) { if bytes >= 128 { i = vector_copy(to, from, bytes); } }
     constexpr(runa: arch == x86_64 or arch == aarch64) {
         while i + 64 <= bytes {
             let d := .(to + i) as uint512*;
@@ -70,6 +103,7 @@ void mem_move = fn(byte* to, byte* from, ulong bytes) {
     -- `to` is inside `from`: from the end to the start
     let i := bytes;
     constexpr(runa: arch == x86_64 or arch == aarch64) {
+        constexpr(runa: arch == x86_64 and avx2 == 1) { if i >= 64 { i = vector_copy_down(to, from, i); } }
         if far >= 8 {
             while i >= 8 {
                 i -= 8;
@@ -86,6 +120,7 @@ void mem_fill = fn(byte* to, byte value, ulong bytes) {
     let i := 0 as ulong;
     constexpr(runa: arch == x86_64 or arch == aarch64) {
         let pattern := .(value as uint8 as uint64) * LOW as uint64;
+        constexpr(runa: arch == x86_64 and avx2 == 1) { if bytes >= 128 { i = vector_fill(to, pattern, bytes); } }
         while i + 32 <= bytes {
             let at := .(to + i) as uint64*;
             at[0] = pattern; at[1] = pattern; at[2] = pattern; at[3] = pattern;
@@ -105,6 +140,7 @@ void mem_fill = fn(byte* to, byte value, ulong bytes) {
 bool mem_same_rest = fn(byte* a, byte* b, ulong bytes) {
     let i := 0 as ulong;
     constexpr(runa: arch == x86_64 or arch == aarch64 or arch == "wasm64") {
+        constexpr(runa: arch == x86_64 and avx2 == 1) { if bytes >= 128 { i = vector_same(a, b, bytes); } }
         while i + 32 <= bytes {
             let x := .(a + i) as uint64*;
             let y := .(b + i) as uint64*;
@@ -170,7 +206,7 @@ extend byte_set {
 --   vector_index   the byte that `a` has 8 times
 --   vector_pair    a byte of `a` that has one of `b` `far` bytes after it
 --   vector_set     a byte of a `byte_set`
-constexpr(runa: arch == x86_64) {
+constexpr(runa: arch == x86_64 and avx2 ~= 1) {
     |ulong, bool| vector_index = fn(byte* at, ulong from, ulong last, uint64 a) {
         let i := from;
         let mark := 0 as uint32;
@@ -214,6 +250,62 @@ constexpr(runa: arch == x86_64) {
              "pmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {4}", "jbe 2b", "jmp 4f",
              "3: bsf {2:32}, {1}", "add {0}, {2}", "4:",
              inout(reg) i, out(reg) mark, out(reg) there, in(reg) at, in(reg) last, in(reg) set,
+             clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15));
+        return i, mark != 0;
+    }
+}
+-- The same with AVX2: 32 at a time while they fit, and then the last 16
+constexpr(runa: arch == x86_64 and avx2 == 1) {
+    |ulong, bool| vector_index = fn(byte* at, ulong from, ulong last, uint64 a) {
+        let i := from;
+        let mark := 0 as uint32;
+        let far := last - 16;
+        asm!("vmovq xmm1, {4}", "vpbroadcastq ymm1, xmm1", "cmp {3}, 16", "jb 5f", "cmp {0}, {5}", "ja 5f",
+             "2: vpcmpeqb ymm0, ymm1, [{2} + {0}]", "vpmovmskb {1}, ymm0", "test {1}, {1}", "jnz 3f", "add {0}, 32", "cmp {0}, {5}", "jbe 2b",
+             "5: xor {1}, {1}", "cmp {0}, {3}", "ja 4f",
+             "6: vpcmpeqb xmm0, xmm1, [{2} + {0}]", "vpmovmskb {1}, xmm0", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {3}", "jbe 6b", "jmp 4f",
+             "3: bsf {5:32}, {1}", "add {0}, {5}", "4: vzeroupper",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) a, inout(reg) far,
+             clobber(xmm0, xmm1));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_pair = fn(byte* at, ulong from, ulong last, uint64 a, uint64 b, ulong far) {
+        let i := from;
+        let other := far;
+        let mark := 0 as uint32;
+        let wide := last - 16;
+        asm!("vmovq xmm1, {4}", "vpbroadcastq ymm1, xmm1", "vmovq xmm4, {5}", "vpbroadcastq ymm4, xmm4", "add {6}, {2}", "cmp {3}, 16", "jb 5f", "cmp {0}, {7}", "ja 5f",
+             "2: vpcmpeqb ymm2, ymm1, [{2} + {0}]", "vpcmpeqb ymm3, ymm4, [{6} + {0}]", "vpand ymm2, ymm2, ymm3",
+             "vpmovmskb {1}, ymm2", "test {1}, {1}", "jnz 3f", "add {0}, 32", "cmp {0}, {7}", "jbe 2b",
+             "5: xor {1}, {1}", "cmp {0}, {3}", "ja 4f",
+             "6: vpcmpeqb xmm2, xmm1, [{2} + {0}]", "vpcmpeqb xmm3, xmm4, [{6} + {0}]", "vpand xmm2, xmm2, xmm3",
+             "vpmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {3}", "jbe 6b", "jmp 4f",
+             "3: bsf {7:32}, {1}", "add {0}, {7}", "4: vzeroupper",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) a, in(reg) b, inout(reg) other, inout(reg) wide,
+             clobber(xmm1, xmm2, xmm3, xmm4));
+        return i, mark != 0;
+    }
+    |ulong, bool| vector_set = fn(byte* at, ulong from, ulong last, byte_set* set) {
+        let i := from;
+        let mark := 0 as uint32;
+        let wide := last - 16;
+        asm!("vbroadcasti128 ymm8, [{4} + 0]", "vbroadcasti128 ymm9, [{4} + 16]", "vbroadcasti128 ymm10, [{4} + 32]", "vbroadcasti128 ymm11, [{4} + 48]", "vbroadcasti128 ymm12, [{4} + 64]", "vbroadcasti128 ymm13, [{4} + 80]", "vbroadcasti128 ymm14, [{4} + 96]", "vbroadcasti128 ymm15, [{4} + 112]",
+             "cmp {3}, 16", "jb 5f", "cmp {0}, {5}", "ja 5f",
+             "2: vmovdqu ymm0, [{2} + {0}]",
+             "vpsubb ymm1, ymm0, ymm8", "vpminub ymm2, ymm1, ymm9", "vpcmpeqb ymm2, ymm2, ymm1",
+             "vpsubb ymm3, ymm0, ymm10", "vpminub ymm4, ymm3, ymm11", "vpcmpeqb ymm4, ymm4, ymm3", "vpor ymm2, ymm2, ymm4",
+             "vpsubb ymm3, ymm0, ymm12", "vpminub ymm4, ymm3, ymm13", "vpcmpeqb ymm4, ymm4, ymm3", "vpor ymm2, ymm2, ymm4",
+             "vpsubb ymm3, ymm0, ymm14", "vpminub ymm4, ymm3, ymm15", "vpcmpeqb ymm4, ymm4, ymm3", "vpor ymm2, ymm2, ymm4",
+             "vpmovmskb {1}, ymm2", "test {1}, {1}", "jnz 3f", "add {0}, 32", "cmp {0}, {5}", "jbe 2b",
+             "5: xor {1}, {1}", "cmp {0}, {3}", "ja 4f",
+             "6: vmovdqu xmm0, [{2} + {0}]",
+             "vpsubb xmm1, xmm0, xmm8", "vpminub xmm2, xmm1, xmm9", "vpcmpeqb xmm2, xmm2, xmm1",
+             "vpsubb xmm3, xmm0, xmm10", "vpminub xmm4, xmm3, xmm11", "vpcmpeqb xmm4, xmm4, xmm3", "vpor xmm2, xmm2, xmm4",
+             "vpsubb xmm3, xmm0, xmm12", "vpminub xmm4, xmm3, xmm13", "vpcmpeqb xmm4, xmm4, xmm3", "vpor xmm2, xmm2, xmm4",
+             "vpsubb xmm3, xmm0, xmm14", "vpminub xmm4, xmm3, xmm15", "vpcmpeqb xmm4, xmm4, xmm3", "vpor xmm2, xmm2, xmm4",
+             "vpmovmskb {1}, xmm2", "test {1}, {1}", "jnz 3f", "add {0}, 16", "cmp {0}, {3}", "jbe 6b", "jmp 4f",
+             "3: bsf {5:32}, {1}", "add {0}, {5}", "4: vzeroupper",
+             inout(reg) i, out(reg) mark, in(reg) at, in(reg) last, in(reg) set, inout(reg) wide,
              clobber(xmm0, xmm1, xmm2, xmm3, xmm4, xmm8, xmm9, xmm10, xmm11, xmm12, xmm13, xmm14, xmm15));
         return i, mark != 0;
     }
