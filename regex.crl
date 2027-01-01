@@ -789,8 +789,8 @@ extend regex {
         regex init = fn($t pattern) { let re := regex.blank(); re.compile(pattern.data(), pattern.size()); return re; }
     }
     void deinit = fn(self) {
-        dump(self->0.*); dump(self->2.*);
-        if self->5.* != nil as byte* { dump(self->5.*); dump(self->8.*); dump(self->11.*); }
+        dump(self->0.* as byte*); dump(self->2.* as byte*);
+        if self->5.* != nil as byte* { dump(self->5.*); dump(self->8.*); dump(self->11.* as byte*); }
         if self->9.* != nil as byte* { dump(self->9.*); }
         if self->14.* != nil as byte_set* { dump(self->14.* as byte*); }
     }

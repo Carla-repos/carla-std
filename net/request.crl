@@ -87,6 +87,6 @@ extend .[byte; N] {
             return -1, "Client not connected to endpoint yet."::err();
         }
 
-        return self.*[0]::rbbbb(socket, N), nullptr;
+        return self.*[0]::rbbbb(socket as uint, N as uint), nullptr;
     }
 }

@@ -25,7 +25,7 @@ void float_big_set = fn(uint64* big, uint64 value, ulong shift) {
         float_big_mul(big, 16777216 as uint64);
         f_left = f_left - 24;
     }
-    float_big_mul(big, .(1 as uint64) << f_left);
+    float_big_mul(big, .(.(1 as uint64) << f_left) as uint64);
 }
 
 -- Compares a + b with c: -1, 0 or 1

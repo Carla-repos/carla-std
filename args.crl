@@ -1,0 +1,99 @@
+-- What was written after the name of the program: `carla run -- notes.txt -v`, or `./bin notes.txt -v`.
+--
+--     let words := program_args();
+--     for int i = 1; i < words.len(); i++ { io.println(words.at(i)); }      -- 0 is the program
+--     words.deinit();
+--
+-- In Linux, Android, macOS and Windows. In the web and in a chip nobody writes them, and there are none.
+
+@outside {
+    ..@import("text");
+    ..@import("files");
+    constexpr(runa: os == Windows) { extern byte* GetCommandLineA = fn(); }
+    constexpr(runa: os == Darwin) {
+        extern int32* _NSGetArgc = fn();
+        extern byte*** _NSGetArgv = fn();
+    }
+}
+
+-- The words, each one with a zero at its end, and how many they are.
+using arg_list = |heap_string, int|;
+
+extend arg_list {
+    int len = fn(self) { self->1.* }
+
+    -- "" when there aren't so many.
+    c_strz at = fn(self, int i) {
+        if i < 0 || i >= self->1.* : return "";
+        let p := self->0.*.data();
+        for int k = 0; k < i; k++ {
+            while p.* != 0 { p = p + 1; }
+            p = p + 1;
+        }
+        return p as c_strz;
+    }
+
+    -- Is there this word? `words.has("-v")`
+    bool has = fn(self, c_strz name) {
+        let b := name as byte*;
+        for int i = 1; i < self->1.*; i++ {
+            let a := self.*.at(i) as byte*;
+            let k := 0;
+            while a[k] != 0 && a[k] == b[k] { k++; }
+            if a[k] == b[k] : return true;
+        }
+        return false;
+    }
+
+    void deinit = fn(self) {
+        self->0.*.deinit();
+        self->1.* = 0;
+    }
+}
+
+arg_list program_args = fn() {
+    let count := 0;
+    constexpr(runa: os == Linux or os == "android") {
+        let words, ok := read_file("/proc/self/cmdline");
+        let p := words.data();
+        for let i := 0 as ulong; i < words.size(); i++ { if p[i] == 0 { count++; } }
+        return words, count;
+    }
+    constexpr(runa: os == Darwin) {
+        let out := text_buf.init(256 as ulong);
+        let all := _NSGetArgv().*;
+        count = _NSGetArgc().* as int;
+        for int i = 0; i < count; i++ {
+            let p := all[i];
+            while p.* != 0 { out.push(p.*); p = p + 1; }
+            out.push(0 as byte);
+        }
+        return out.finish(), count;
+    }
+    -- One text, as it was written: `"a b"` is one word, and `\"` is a quote
+    constexpr(runa: os == Windows) {
+        let out := text_buf.init(256 as ulong);
+        let p := GetCommandLineA();
+        while true {
+            while p.* == 32 || p.* == 9 { p = p + 1; }
+            if p.* == 0 : break;
+            let inside := false;
+            while p.* != 0 && .(inside || p.* != 32 && p.* != 9) {
+                let bars := 0;
+                while p.* == 92 { bars++; p = p + 1; }
+                if p.* != 34 {
+                    for int k = 0; k < bars; k++ { out.push(92 as byte); }
+                    if bars == 0 { out.push(p.*); p = p + 1; }
+                    continue;
+                }
+                for int k = 0; k < bars / 2; k++ { out.push(92 as byte); }
+                if bars % 2 == 1 { out.push(34 as byte); } else { inside = !inside; }
+                p = p + 1;
+            }
+            out.push(0 as byte);
+            count++;
+        }
+        return out.finish(), count;
+    }
+    return ""::copy(), 0;
+}

@@ -1,0 +1,218 @@
+-- Plugins: commands, flags and tricks for `carla`, written in Carla.
+--
+--     ..@import("plugin");
+--     ..@import("stdio");
+--
+--     !!CONFIG {
+--         name: "hello",
+--         reason: "Says hello",
+--         version: "1.0",
+--         author: "Ana",
+--     }
+--
+--     int hello = fn(plugin carla) {
+--         for let i : 0..carla.number("times") { printf("hello, %!\n", carla.arg(0)); }
+--         0                                                       -- how it ended: 0 is well
+--     }
+--
+--     void setup = fn(plugin carla) {
+--         let command := carla.add_command("hello", "Says hello", ::hello);
+--         command.add_arg("who", "Who gets it")::otherwise("world");
+--         command.add_flag("times", "t", "How many times")::number(1, 10)::otherwise("1");
+--     }
+--     PLUGIN(setup)
+--
+-- `carla` does the rest: it reads what was written, says what is wrong in it, and makes `carla hello --help`.
+-- `carla plugins --new name` makes the whole folder.
+--
+-- The texts that `carla` gives are valid until the command ends. Only the first thread can call it: another one
+-- changes a value, and that one looks at it.
+
+@outside {
+    ..@import("text");
+    ..@import("memory");
+}
+
+-- ------------------------------------------------------------------------------- what the plugin is
+
+-- `carla` reads it in this order (CONFIG, in src/plugins/rules.rs): a new member goes in the end
+using plugin_config = |
+    c_strz `id:"name"`,             -- of the plugin: small letters, numbers, - and _
+    c_strz `id:"reason"`,           -- what it is for, in a line
+    c_strz `id:"version"`,
+    c_strz `id:"author"`,
+    -- these can be nil
+    c_strz `id:"license"`,
+    c_strz `id:"site"`,
+    c_strz `id:"contact"`,
+    c_strz `id:"needs"`,            -- the oldest Carla where it works: "27.0"
+    c_strz `id:"notes"`             -- anything else that who uses it has to know
+|;
+
+-- The fields go in any order. It makes `plugin_config config = fn()`, that always gives the whole tuple: what wasn't
+-- written is nil. The first four are needed, and `carla` says which one is missing.
+our @match { !!CONFIG { fields..$(key:$identifier : value:$expr),* $(,)? } } {
+    plugin_config config = fn() {
+        let all := plugin_config {
+            nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz, nil as c_strz
+        };
+        let members := &all;
+        @destruct(members);
+        ...$($fields::key = $fields::value;)
+        all
+    }
+    export void carla_plugin_config = fn(plugin_config* to) { to.* = config(); }
+}
+
+-- `setup` is a `void name = fn(plugin carla)` with the `add_...`. It is called each time that the plugin is loaded, and when
+-- it's installed: it only says what there is, and does nothing.
+our @define PLUGIN(SETUP) {
+    export int carla_plugin_api = fn() { 2 }
+    export int carla_plugin_setup = fn(plugin carla) { SETUP(carla); 0 }
+}
+
+-- ------------------------------------------------------------------------------- the way to carla
+
+using plugin = uint;                    -- the function of `carla` that does it all (src/plugins/host.rs: the two change together)
+
+void plugin_call = fn(fn_ref call, int operation, int* frame) { fn call(operation, frame); }
+int plugin_ask = fn(uint call, int operation, int a, int b, int c, int d) {
+    let frame := .[int; 8] { 0, a, b, c, d, 0, 0, 0 };
+    let at := &frame as int*;
+    plugin_call(call as fn_ref, operation, at);
+    at[0]
+}
+-- nil, when there is none or when this `carla` is older and doesn't know the operation
+c_strz plugin_text = fn(uint call, int operation, int a, int b) {
+    let at := plugin_ask(call, operation, a, b, 0, 0);
+    if at <= 0 : return nil as c_strz;
+    at as generic_ptr as c_strz
+}
+
+-- ------------------------------------------------------------------------------- the rules
+
+-- Of a flag, of an argument, or of the value of a trick. Each one gives itself back, so they go in a row:
+--
+--     carla.add_flag("port", "p", "Where it is")::number(1, 65535)::otherwise("80");
+-- `ignore` is for the compiler: who doesn't use what they give loses nothing, and it doesn't warn
+using plugin_rule = |uint `id:"call" ignore:"yes"`, int `id:"number"`|;
+
+extend plugin_rule {
+    plugin_rule change = fn(self, int what, int a, int b) { _ = plugin_ask(self->0.*, 23, self->1.*, what, a, b); self.* }
+
+    -- It has a value, that the help shows like this: "<file>"
+    plugin_rule takes     = fn(self, c_strz shown) { self.*.change(1, shown as int, 0) }
+    -- It has a value, and the command doesn't run without it
+    plugin_rule needed    = fn(self) { self.*.change(2, 0, 0) }
+    plugin_rule one_of    = fn(self, []c_strz values) { if var count, all := values; false {} self.*.change(3, count as int, all as int) }
+    plugin_rule number    = fn(self, int low, int high) { self.*.change(4, low, high) }
+    plugin_rule otherwise = fn(self, c_strz value) { self.*.change(5, value as int, 0) }        -- when nobody writes it
+    plugin_rule is_file   = fn(self) { self.*.change(6, 0, 0) }                                 -- and it has to be there
+}
+
+using plugin_command = |uint `id:"call" ignore:"yes"`, int `id:"number"`|;
+
+extend plugin_command {
+    -- `--loud`, or `-l`; the letter can be "". Alone it's there or it isn't: with one of the rules, it has a value
+    plugin_rule add_flag = fn(self, c_strz name, c_strz letter, c_strz about) {
+        return self->0.*, plugin_ask(self->0.*, 21, self->1.*, name as int, letter as int, about as int);
+    }
+    -- What comes without a `-`, in the order that they are added
+    plugin_rule add_arg = fn(self, c_strz name, c_strz about) { return self->0.*, plugin_ask(self->0.*, 22, self->1.*, name as int, about as int, 0); }
+    plugin_command example = fn(self, c_strz line) { _ = plugin_ask(self->0.*, 25, self->1.*, line as int, 0, 0); self.* }
+}
+
+extend plugin {
+    -- ------------------------------------------------------------------------------- in the setup
+
+    -- `carla name`. The function is an `int name = fn(plugin carla)`
+    plugin_command add_command = fn(self, c_strz name, c_strz about, fn_ref call) {
+        return self.* as uint, plugin_ask(self.* as uint, 20, name as int, about as int, call as int, 0);
+    }
+    -- In all the commands of the plugin
+    plugin_rule add_flag = fn(self, c_strz name, c_strz letter, c_strz about) {
+        return self.* as uint, plugin_ask(self.* as uint, 21, 0, name as int, letter as int, about as int);
+    }
+    -- `--name`, or `--name:value`, in any command of `carla`: `carla build --phone`. The function is an
+    -- `int name = fn(plugin carla)` that is called before the command, and changes what it got with `set_flag`.
+    -- 0 goes on, and anything else stops there
+    plugin_rule add_trick = fn(self, c_strz name, c_strz about, fn_ref call) {
+        return self.* as uint, plugin_ask(self.* as uint, 24, name as int, about as int, call as int, 0);
+    }
+    -- Another program of the plugin, that `start("name")` and `run("name")` find. It is compiled when the plugin is installed
+    void add_program = fn(self, c_strz name, c_strz main, c_strz libs) { _ = plugin_ask(self.* as uint, 26, name as int, main as int, libs as int, 0); }
+
+    -- ------------------------------------------------------------------------------- what was asked
+
+    c_strz command = fn(self) { plugin_text(self.* as uint, 33, 0, 0) }         -- in a trick, the one that it comes before
+    -- nil when it isn't there, and it has no `otherwise`
+    c_strz arg = fn(self, int i) { plugin_text(self.* as uint, 31, i, 0) }
+    c_strz arg = fn(self, int i, c_strz missing) { let one := self.*.arg(i); if one == nil : return missing; one }
+    int args = fn(self) { plugin_ask(self.* as uint, 32, 0, 0, 0, 0) }
+    -- The value of a flag
+    c_strz flag = fn(self, c_strz name) { plugin_text(self.* as uint, 30, name as int, 0) }
+    c_strz flag = fn(self, c_strz name, c_strz missing) { let one := self.*.flag(name); if one == nil : return missing; one }
+    bool has = fn(self, c_strz name) { self.*.flag(name) != nil }
+    -- As a number: 0 when it isn't there, so give it an `otherwise`
+    int number = fn(self, c_strz name) {
+        let one := self.*.flag(name);
+        if one == nil : return 0;
+        if var value, ok := one.to_int(); true { if ok : return value as int; }
+        0
+    }
+
+    -- Of a trick: what came after the `:`, or nil
+    c_strz value = fn(self) { plugin_text(self.* as uint, 34, 0, 0) }
+    -- Changes a flag of the command that comes after: `carla.set_flag("target", "wasm64-web")`. One without a value
+    -- is "true". False when the command has no flag with this name
+    bool set_flag = fn(self, c_strz name, c_strz value) { plugin_ask(self.* as uint, 35, name as int, value as int, 0, 0) == 1 }
+    void drop_flag = fn(self, c_strz name) { _ = plugin_ask(self.* as uint, 36, name as int, 0, 0, 0); }
+
+    -- ------------------------------------------------------------------------------- other programs
+
+    -- "carla" is this same compiler, and the programs of the plugin are found by their name. They give how it ended.
+    int run = fn(self, []c_strz words) { if var count, all := words; false {} plugin_ask(self.* as uint, 1, count as int, all as int, 0, 0) }
+    int run_all = fn(self, c_strz* words, int count) { plugin_ask(self.* as uint, 1, count, words as int, 0, 0) }
+
+    -- It goes on while this one does other things. 0 when it didn't start. What is still open ends with the command.
+    int start = fn(self, []c_strz words) { if var count, all := words; false {} plugin_ask(self.* as uint, 2, count as int, all as int, 0, 0) }
+    bool is_running = fn(self, int program) { plugin_ask(self.* as uint, 3, program, 0, 0, 0) != 0 }
+    void stop = fn(self, int program) { _ = plugin_ask(self.* as uint, 4, program, 0, 0, 0); }
+    int wait = fn(self, int program) { plugin_ask(self.* as uint, 5, program, 0, 0, 0) }
+
+    -- What it writes, and how it ended: `if let text, code := carla.output("git", "status"); code == 0 { ... }`
+    |c_strz, int| output = fn(self, []c_strz words) { if var count, all := words; false {} self.*.output_all(all, count as int) }
+    |c_strz, int| output_all = fn(self, c_strz* words, int count) {
+        let frame := .[int; 8] { 0, count, words as int, 0, 127, 0, 0, 0 };
+        let at := &frame as int*;
+        plugin_call(self.* as fn_ref, 6, at);
+        return at[0] as generic_ptr as c_strz, at[4];
+    }
+
+    -- ------------------------------------------------------------------------------- who is using it
+
+    -- Which one was chosen, with the arrows. -1 when nobody did: a Ctrl+C, or there is no terminal
+    int ask = fn(self, c_strz title, []c_strz options) { if var count, all := options; false {} plugin_ask(self.* as uint, 7, count as int, all as int, 0, title as int) }
+    bool sure = fn(self, c_strz question) { self.*.ask(question, "No", "Yes") == 1 }
+    void good = fn(self, c_strz text) { _ = plugin_ask(self.* as uint, 13, 0, text as int, 0, 0); }
+    void warn = fn(self, c_strz text) { _ = plugin_ask(self.* as uint, 13, 1, text as int, 0, 0); }
+    void bad  = fn(self, c_strz text) { _ = plugin_ask(self.* as uint, 13, 2, text as int, 0, 0); }
+    void note = fn(self, c_strz text) { _ = plugin_ask(self.* as uint, 13, 3, text as int, 0, 0); }
+    -- In the browser
+    bool open = fn(self, c_strz address) { plugin_ask(self.* as uint, 9, address as int, 0, 0, 0) != 0 }
+
+    -- ------------------------------------------------------------------------------- the project
+
+    -- A number that changes when a file of the folder does. What is hidden, and `target`, don't count.
+    int mark = fn(self, c_strz folder) { plugin_ask(self.* as uint, 8, folder as int, 0, 0, 0) }
+    -- Of target.eva: `carla.setting("target", "main")`. nil when it isn't there
+    c_strz setting = fn(self, c_strz section, c_strz name) { plugin_text(self.* as uint, 10, section as int, name as int) }
+    -- Of the environment: `carla.variable("HOME")`
+    c_strz variable = fn(self, c_strz name) { plugin_text(self.* as uint, 11, name as int, 0) }
+    -- Where the plugin is installed: the folder `files` of the repository is `files` there
+    c_strz own_folder = fn(self) { plugin_text(self.* as uint, 12, 0, 0) }
+    c_strz project_folder = fn(self) { plugin_text(self.* as uint, 12, 1, 0) }
+    -- As the targets are written: "x86_64-linux"
+    c_strz machine = fn(self) { plugin_text(self.* as uint, 12, 2, 0) }
+    c_strz version = fn(self) { plugin_text(self.* as uint, 14, 0, 0) }
+}

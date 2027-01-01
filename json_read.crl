@@ -165,7 +165,7 @@ bool json_scan_string = fn(generic_ptr j_reader) {
         let j_near := i + 12;
         if j_near > j_end { j_near = j_end; }
         while i < j_near && j_text[i] != 34 && j_text[i] != 92 && j_text[i] >= 32 { i++; }
-        if i == j_near && i < j_end { i += mem_index_set(j_text + i, r[8] as byte_set*, j_end - i); }
+        if i == j_near && i < j_end { i += mem_index_set(.(j_text + i) as byte*, r[8] as byte_set*, j_end - i); }
 
         r[0] = i;
         if i >= j_end {
@@ -222,8 +222,8 @@ ulong json_unescape = fn(uint8* j_dst, uint8* j_src, ulong j_size) {
         if j_near > j_size { j_near = j_size; }
         while i < j_near && j_src[i] != 92 { j_dst[n] = j_src[i]; n++; i++; }
         if i == j_near && i < j_size {
-            let j_more := mem_index(j_src + i, 92 as byte, j_size - i);
-            mem_copy(j_dst + n, j_src + i, j_more);
+            let j_more := mem_index(.(j_src + i) as byte*, 92 as byte, j_size - i);
+            mem_copy(.(j_dst + n) as byte*, .(j_src + i) as byte*, j_more);
             n += j_more; i += j_more;
         }
         if i < j_size {
@@ -471,7 +471,7 @@ void json_big_shift = fn(uint64* j_big, ulong n, ulong j_bits) {
             else { j_big[i] = 0 as uint64; }
         }
     }
-    json_big_mul(j_big, n, .(1 as uint64) << .(j_bits % 32), 0 as uint64);
+    json_big_mul(j_big, n, .(.(1 as uint64) << .(j_bits % 32)) as uint64, 0 as uint64);
 }
 
 void json_big_half = fn(uint64* j_big, ulong n) {
